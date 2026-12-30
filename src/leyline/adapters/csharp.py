@@ -958,6 +958,11 @@ class _Walker:
             if binding is not None:
                 name = _text(binding.child_by_field_name("name") or _child(binding, "identifier"))
                 receiver, rtype = self._receiver(fn.children[0], scope, type_id)
+        elif fn.type == "member_binding_expression" and node.parent is not None \
+                and node.parent.type == "conditional_access_expression" and node.parent.children:
+            # tree-sitter-c-sharp >= 0.25: `a?.B(x)` is conditional_access(a, invocation(.B, args)).
+            name = _text(fn.child_by_field_name("name") or _child(fn, "identifier"))
+            receiver, rtype = self._receiver(node.parent.children[0], scope, type_id)
         if not name:
             return
         if name == "nameof":
