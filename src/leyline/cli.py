@@ -18,6 +18,10 @@ from .indexer import index
 DEFAULT_DB = ".leyline/leyline.db"
 
 
+def _compact(args) -> bool:
+    return bool(getattr(args, "compact", False)) or os.environ.get("LEYLINE_COMPACT", "").strip().lower() in ("1", "true", "yes")
+
+
 def _spec(con, args) -> int:
     from . import loop, spec
     if args.action != "resolve" and args.target.startswith(("pr-", "quick-")) and not Path(args.target).is_dir():
@@ -47,7 +51,11 @@ def _spec(con, args) -> int:
         print(spec.verify_text(r))
         return 0 if r["done_as_agreed"] else 1
     if args.action == "facts":
-        _print(spec.review_facts(con, args.target, args.reviewer))
+        r = spec.review_facts(con, args.target, args.reviewer)
+        if getattr(args, "format", "json") == "md" and "error" not in r:
+            print(spec.facts_markdown(r), end="")
+        else:
+            _print(r)
     elif args.action == "findings":
         _findings(con, "spec-" + Path(args.target).name)
     elif args.action in ("finding", "file"):   # `file` is the older name
@@ -83,7 +91,10 @@ def _pr_spec(con, args) -> int:
             r = quick.review_facts(con, cid, args.reviewer)
         else:
             r = pr.review_facts(con, cid, args.reviewer)
-        _print(r)
+        if getattr(args, "format", "json") == "md" and "error" not in r:
+            print(spec.facts_markdown(r), end="")
+        else:
+            _print(r)
         return 1 if "error" in r else 0
     if args.action == "findings":
         _findings(con, cid)
@@ -123,7 +134,7 @@ def _pr(args) -> int:
         return 2
     db = args.db or str(top / DEFAULT_DB)
     try:
-        r = pr.review(db, top, args.base, about, args.github, args.id)
+        r = pr.review(db, top, args.base, about, args.github, args.id, mutants_file=args.mutants)
     except pr.GitError as e:
         print(f"leyline: {e}", file=sys.stderr)
         return 2
@@ -134,6 +145,9 @@ def _pr(args) -> int:
     code = 1 if args.gate and not g["passed"] else 0   # without --gate a review never fails the command
     if args.json:
         _print({k: v for k, v in r.items()})
+        return code
+    if _compact(args):
+        print(pr.compact_text(r), end="")
         return code
     print(pr.text(r))
     print(f"written to {r['page']}")
@@ -177,7 +191,7 @@ def _quick(args) -> int:
         return 2
     if args.done:
         r = quick.done(db, args.done if args.done.startswith("quick-") else "quick-" + args.done, results, args.coverage,
-                       args.about)
+                       args.about, mutants_file=args.mutants)
         if "error" in r:
             print(f"leyline: {r['error']}", file=sys.stderr)
             return 1
@@ -189,7 +203,7 @@ def _quick(args) -> int:
         return 2
     if _not_dirs([args.path]):
         return 2
-    r = quick.start(db, args.what, args.about, results, args.path, args.id, args.new_baseline)
+    r = quick.start(db, args.what, args.about, results, args.path, args.id, args.new_baseline, plan_path=args.plan)
     if "error" in r:
         print(f"leyline: {r['error']}", file=sys.stderr)
         return 1
@@ -199,6 +213,25 @@ def _quick(args) -> int:
 
 def _affected(args) -> int:
     from . import affected, loop
+    if args.about:
+        db = args.db or loop.find_store(Path.cwd()) or DEFAULT_DB
+        if not Path(db).exists():
+            print("leyline: no map of this code yet. Run `leyline map <repo>` first.", file=sys.stderr)
+            return 2
+        loop.refresh(db)
+        con = store.connect(db)
+        try:
+            r = affected.select_names(con, args.about)
+        finally:
+            con.close()
+        if "error" in r:
+            print(f"leyline: {r['error']}", file=sys.stderr)
+            return 1
+        _print(r) if args.json else print(affected.text(r))
+        return 0
+    if not args.change:
+        print("leyline: give a change id or --about <name ...>", file=sys.stderr)
+        return 2
     folder = loop.find_change(args.change, args.db or DEFAULT_DB)
     db = args.db or (loop.find_store(folder) if folder else None) or DEFAULT_DB
     if not Path(db).exists():
@@ -218,24 +251,36 @@ def _affected(args) -> int:
 
 
 def _mutants(args) -> int:
-    """`leyline mutants <change>`: write the mutation plan of a spec change and say how to run it."""
-    import re as _re
+    """`leyline mutants [change]`: write a mutation plan for a spec, quick, PR, or filtered target."""
     from . import loop, mutants
-    if _re.match(r"(pr|quick)-", args.change):
-        print(f"leyline: a mutation plan is for a spec change (an OpenSpec folder); {args.change} is not one.", file=sys.stderr)
+    change = args.change
+    if not change and not (args.since or args.only or args.files):
+        print("leyline: give a change id (spec, quick-<slug>, pr-<id>), or --since/--only/--files", file=sys.stderr)
         return 2
-    folder = loop.find_change(args.change, args.db or DEFAULT_DB)
-    if folder is None:
-        print(f"leyline: no change folder {args.change!r}: looked for it as a path and under openspec/changes/.", file=sys.stderr)
-        return 2
-    db = args.db or loop.find_store(folder) or DEFAULT_DB
+    if change and change.startswith(("pr-", "quick-")):
+        db = args.db or loop.find_store(Path.cwd()) or DEFAULT_DB
+        target: str | Path = change
+    elif change:
+        folder = loop.find_change(change, args.db or DEFAULT_DB)
+        if folder is None and not (args.since or args.only or args.files):
+            print(f"leyline: no change folder {change!r}: looked for it as a path and under openspec/changes/.", file=sys.stderr)
+            return 2
+        if folder is not None:
+            db = args.db or loop.find_store(folder) or DEFAULT_DB
+            target = folder
+        else:
+            db = args.db or loop.find_store(Path.cwd()) or DEFAULT_DB
+            target = change
+    else:
+        db = args.db or loop.find_store(Path.cwd()) or DEFAULT_DB
+        target = "custom"
     if not Path(db).exists():
         print("leyline: no map of this code yet. Run `leyline map <repo>` first.", file=sys.stderr)
         return 2
     loop.refresh(db)   # the code as it is now
     con = store.connect(db)
     try:
-        r = mutants.plan(con, folder, args.max)
+        r = mutants.plan(con, target, args.max, only=args.only, files=args.files, since=args.since, all_lines=args.all_lines)
     finally:
         con.close()
     if "error" in r:
@@ -247,16 +292,35 @@ def _mutants(args) -> int:
 
 def _drift(args) -> int:
     from . import drift, loop
+    if args.accept and args.update:
+        print("leyline: --accept and --update cannot be used together", file=sys.stderr)
+        return 2
     db = args.db or loop.find_store(Path(args.path)) or DEFAULT_DB
     if not Path(db).exists():
         print("leyline: no map of this code yet. Run `leyline map <repo>` first.", file=sys.stderr)
         return 2
-    r = drift.run(db, args.path, args.accept)
+    r = drift.run(db, args.path, do_accept=args.accept, do_refresh=not args.no_refresh, do_update=args.update)
     if args.json:
         _print(r)
+    elif _compact(args):
+        print(drift.compact_text(r), end="")
     else:
         print(drift.text(r) + "\n".join(drift.next_steps(r)))
     return 1 if r["fails"] else 0
+
+
+def _audit(args) -> int:
+    from . import audit, loop
+    db = args.db or loop.find_store(Path.cwd()) or DEFAULT_DB
+    if not Path(db).exists():
+        print("leyline: no map of this code yet. Run `leyline map <repo>` first.", file=sys.stderr)
+        return 2
+    r = audit.build(db, args.target, budget_tokens=args.tokens, reviewer=args.reviewer, files=args.files, base=args.base)
+    if "error" in r:
+        print(f"leyline: {r['error']}", file=sys.stderr)
+        return 1
+    _print(r) if args.json else print(r["text"], end="")
+    return 0
 
 
 def _short(con, i: str) -> str:
@@ -269,19 +333,24 @@ def _short(con, i: str) -> str:
 
 
 def _impact(con, args) -> int:
-    """`leyline impact <name or id>`: the CLI side of the MCP `impact` tool."""
-    found = query.find(con, args.node)
-    if "error" in found:
-        print(f"leyline: {found['error']}\n{_candidates(found)}".rstrip(), file=sys.stderr)
-        return 1
-    r = query.impact(con, found["id"], args.depth)
+    """`leyline impact <name or id> [more ...]`: the CLI side of the MCP `impact` tool."""
+    targets = args.node if isinstance(args.node, list) else [args.node]
+    ids = []
+    for raw in targets:
+        found = query.find(con, raw)
+        if "error" in found:
+            print(f"leyline: {found['error']}\n{_candidates(found)}".rstrip(), file=sys.stderr)
+            return 1
+        ids.append(found["id"])
+    r = query.impact_many(con, ids, args.depth)
     if args.json:
         _print(r)
         return 0
-    print(f"{found['id']}\nreached by {_n(r['reached_by'], 'place')} within {_n(r['depth_limit'], 'call')}"
+    head = ", ".join(r.get("ids") or [r["id"]])
+    print(f"{head}\nreached by {_n(r['reached_by'], 'place')} within {_n(r['depth_limit'], 'call')}"
           + (", across modules" if r["crosses_module_boundary"] else "")
           + (", across repositories" if r["crosses_repo_boundary"] else ""))
-    verb = "used" if (query._node(con, found["id"]) or {"kind": ""})["kind"] == "field" else "called"
+    verb = "used" if len(ids) == 1 and (query._node(con, ids[0]) or {"kind": ""})["kind"] == "field" else "called"
     for m in r["by_module"]:
         near = [_short(con, d) for d in m["direct"]]
         print(f"  {m['module']:<28} {m['count']:>5}"
@@ -610,7 +679,8 @@ ADVANCED = """advanced commands (leyline <command> -h for each):
   coverage      import measured test coverage, or show it
   rules         check the architecture rules
   affected-tests  the tests to run for a change, as a command
-  mutants       a plan of small breaks of what a spec change edited, to find tests that assert nothing about it
+  mutants       a plan of small breaks of what a change edited, to find tests that assert nothing about it
+  audit         a single budgeted review packet (leads, hygiene, mutants, learnings, source bodies, checklist)
   spec          the spec loop step by step: brief, facts, finding (or file), findings, resolve, verify
   drift         code the specs name that has moved, changed signature or gone since they were written
   learnings     past decisions on review findings, which later reviews read first; retire or confirm one
@@ -677,12 +747,31 @@ def _loop(args) -> int:
             if args.path:
                 print("leyline: --forget takes no repository to map: forget first, then map", file=sys.stderr)
                 return 2
+            if args.add:
+                print("leyline: --add and --forget cannot be used together", file=sys.stderr)
+                return 2
             db = args.db or str(loop.find_store(Path.cwd()) or DEFAULT_DB)
             r = loop.forget(db, args.forget)
             if "error" in r:
                 print(f"leyline: {r['error']}", file=sys.stderr)
                 return 1
             print(r["said"] + ("\n" + loop.map_text(r) if r.get("repos") else ""))
+            return 0
+        if args.add:
+            if args.repo:
+                print("leyline: --add and --repo cannot be used together", file=sys.stderr)
+                return 2
+            if not args.path:
+                print("leyline: --add requires one or more repository paths", file=sys.stderr)
+                return 2
+            if _not_dirs(args.path):
+                return 2
+            db = args.db or str(loop.find_store(Path.cwd()) or DEFAULT_DB)
+            r = loop.add_repos(db, args.path, exact=args.exact, scip=args.scip, full=args.full)
+            if "error" in r:
+                print(f"leyline: {r['error']}", file=sys.stderr)
+                return 1
+            print(loop.map_text(r))
             return 0
         paths = args.path or ["."]
         if _not_dirs(paths):
@@ -716,20 +805,20 @@ def _loop(args) -> int:
         return 2
     name = args.change
     if args.cmd == "plan":
-        r = loop.plan(db, change, results, args.new_baseline)
+        r = loop.plan(db, change, results, args.new_baseline, page=args.page)
         if "error" in r:
             print(f"leyline: {r['error']}", file=sys.stderr)
             return 1
-        print(loop.plan_text(r, name))
+        print(loop.plan_compact(r, name) if _compact(args) else loop.plan_text(r, name))
         from . import spec
         return 0 if spec.brief_status(r)["ready"] else 1
-    r = loop.check(db, change, results, args.coverage, args.mutants)
+    r = loop.check(db, change, results, args.coverage, args.mutants, page=args.page)
     if "error" in r:
         print(f"leyline: {r['error']}", file=sys.stderr)
         for line in r.get("next") or []:
             print(line, file=sys.stderr)
         return 1
-    print(loop.check_text(r, name))
+    print(loop.check_compact(r, name) if _compact(args) else loop.check_text(r, name))
     return 0 if r["done_as_agreed"] else 1
 
 
@@ -827,6 +916,7 @@ def _main(argv=None) -> int:
                    help="let a compiler overrule the syntax-based links (default: auto, whatever is available)")
     p.add_argument("--scip", action="append", default=[], metavar="FILE", help="a SCIP index to read (repeatable)")
     p.add_argument("--full", action="store_true", help="index everything again, not only what changed since the last map")
+    p.add_argument("--add", action="store_true", help="add one or more repositories to an existing store/workspace")
     p.add_argument("--forget", action="append", metavar="ID", help="drop a repository from the store (a workspace member"
                                                                 " that is gone or no longer wanted) and map the rest again;"
                                                                 " repeatable")
@@ -837,6 +927,8 @@ def _main(argv=None) -> int:
                                                   " with after; " + READS)
     p.add_argument("--new-baseline", action="store_true",
                    help="compare from the code as it is now, forgetting the picture kept from the first plan")
+    p.add_argument("--page", action="store_true", help="also refresh the HTML map page (.leyline/map.html) when present")
+    p.add_argument("--compact", action="store_true", help="print compact output (or set LEYLINE_COMPACT=1)")
     p = sub.add_parser("check", description="After the change is made: re-map, record the test output, and say whether the"
                                             " change was done as agreed. Exits 0 only when it was.")
     p.add_argument("change", help="the change folder, or its id under openspec/changes/")
@@ -847,16 +939,24 @@ def _main(argv=None) -> int:
     p.add_argument("--mutants", metavar="FILE", help="the results.jsonl a run of `leyline mutants <change>` wrote: says whether"
                                                     " each scenario's own tests failed a mutant of the changed code (a"
                                                     " scenario whose did not is `unasserted`)")
-    p = sub.add_parser("mutants", description="A plan of small breaks of the code a spec change edited, to find scenarios whose"
-                                              " own tests would pass whatever the change did: patches, plan.json and a"
-                                              " run.py under .leyline/mutants/<change>/. Leyline never runs it.")
-    p.add_argument("change", help="the change folder, or its id under openspec/changes/ (a spec change)")
+    p.add_argument("--page", action="store_true", help="also refresh the HTML map page (.leyline/map.html) when present")
+    p.add_argument("--compact", action="store_true", help="print compact output (or set LEYLINE_COMPACT=1)")
+    p = sub.add_parser("mutants", description="A plan of small breaks of the code a spec, quick or PR change edited (or"
+                                              " filtered files/functions), to find tests that would pass whatever the"
+                                              " change did: patches, plan.json and run.py under .leyline/mutants/<change>/."
+                                              " Leyline never runs it.")
+    p.add_argument("change", nargs="?", help="the change folder, spec id, quick-<slug>, or pr-<id> (optional with --since/--only/--files)")
     p.add_argument("--max", type=int, default=30, help="the most mutants (default 30)")
+    p.add_argument("--only", nargs="+", metavar="NAME", help="only mutate these functions or symbols")
+    p.add_argument("--files", nargs="+", metavar="FILE", help="only mutate these files")
+    p.add_argument("--since", metavar="REF", help="mutate lines changed since this git ref")
+    p.add_argument("--all-lines", action="store_true", help="mutate all lines in targeted files instead of only changed lines")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("affected-tests", description="The tests to run for a change, and a command that runs them: the"
                                                      " tests measured running the changed code when per-test coverage is"
                                                      " imported, else those whose path on the map passes through it.")
-    p.add_argument("change", help="the change folder or its id, or a review id such as pr-123")
+    p.add_argument("change", nargs="?", help="the change folder or its id, or a review id such as pr-123")
+    p.add_argument("--about", nargs="+", metavar="NAME", help="select tests reaching these symbols or files (no change needed)")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("pr", description="Review a branch or pull request someone else wrote: map the commit it left"
                                          " its base at, compare it with the checkout, and print what the change reaches"
@@ -865,9 +965,11 @@ def _main(argv=None) -> int:
     p.add_argument("--about", help="what the change says it does (its title and description); - reads stdin")
     p.add_argument("--about-file", metavar="FILE", help="the same, from a file")
     p.add_argument("--github", metavar="NUMBER", help="take the base, title and description from this GitHub pull request"
-                                                     " (needs gh; check the pull request out first)")
+                                                      " (needs gh; check the pull request out first)")
     p.add_argument("--id", help="name the review pr-<id> (default: the PR number, else the branch name)")
     p.add_argument("--path", default=".", help="the checkout (default: here)")
+    p.add_argument("--mutants", metavar="FILE", help="results.jsonl from `leyline mutants pr-<id>`")
+    p.add_argument("--compact", action="store_true", help="print compact output (or set LEYLINE_COMPACT=1)")
     p.add_argument("--gate", action="store_true", help="exit 1 when anything that blocks is left (set under [pr] in"
                                                        " openspec/leyline.toml); without it the review exits 0")
     p.add_argument("--json", action="store_true")
@@ -878,9 +980,11 @@ def _main(argv=None) -> int:
     p.add_argument("what", nargs="?", help="the change in a sentence, such as \"make the retry count 3\"")
     p.add_argument("--about", nargs="+", metavar="NAME", help="the code it touches: `Owner.name`, `module.func`, a constant")
     p.add_argument("--done", metavar="ID", help="after the change: the quick-<slug> the first run printed")
+    p.add_argument("--plan", metavar="FILE", help="link an external plan markdown file (relaxes grown warning)")
     p.add_argument("--tests", metavar="FILE", help="test runner output (- for stdin): before the edit with the sentence,"
                                                   " after it with --done; " + READS)
     p.add_argument("--coverage", metavar="FILE", help="with --done: coverage measured on that test run")
+    p.add_argument("--mutants", metavar="FILE", help="with --done: results.jsonl from `leyline mutants quick-<slug>`")
     p.add_argument("--id", help="name it quick-<id> (default: from the sentence)")
     p.add_argument("--to-spec", metavar="SPEC_ID", help="it grew: hand its baseline and test run to openspec/changes/<SPEC_ID>"
                                                        " (`leyline quick --to-spec <id> quick-<slug>`)")
@@ -906,6 +1010,10 @@ def _main(argv=None) -> int:
     p.add_argument("path", nargs="?", default=".", help="the repository, or its openspec/ folder (default: here)")
     p.add_argument("--accept", action="store_true", help="the specs and the code agree as they are now: record that, in"
                                                          " openspec/leyline-anchors.json, to compare with later")
+    p.add_argument("--update", action="store_true", help="refresh ok/body hashes and clean unanchored names without accepting"
+                                                         " gone, renamed, moved, signature or ambiguous items")
+    p.add_argument("--no-refresh", action="store_true", help="read the existing store without re-mapping first")
+    p.add_argument("--compact", action="store_true", help="print compact output (or set LEYLINE_COMPACT=1)")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("grade", description="measure the call links found against a compiler's (a SCIP index, or roslyn for C#)")
     p.add_argument("root", help="the repository")
@@ -942,9 +1050,9 @@ def _main(argv=None) -> int:
     p.add_argument("--direction", default="both", choices=["in", "out", "both"])
     p.add_argument("--kinds", nargs="*")
     p.add_argument("--json", action="store_true")
-    p = sub.add_parser("impact", description="what can reach a node through calls and channels, grouped by module,"
-                                             " and the flows that pass through it")
-    p.add_argument("node", help="a node id, or a name such as Owner.method or a file path")
+    p = sub.add_parser("impact", description="what can reach one or more nodes through calls and channels, grouped by module,"
+                                             " and the flows that pass through them")
+    p.add_argument("node", nargs="+", help="one or more node ids, or names such as Owner.method or a file path")
     p.add_argument("--depth", type=int, default=6, help="how many calls back to follow (default 6)")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("source", description="source text of a node")
@@ -1030,6 +1138,15 @@ def _main(argv=None) -> int:
     p.add_argument("reason", nargs="?", help="for resolve: why")
     p.add_argument("--before", help="verify: label of the test run recorded before the change")
     p.add_argument("--after", help="verify: label of the test run recorded after it")
+    p.add_argument("--format", choices=["json", "md"], default="json", help="facts: output format (default json)")
+    p = sub.add_parser("audit", description="One budgeted review packet combining static leads, hygiene checks, fresh"
+                                            " mutant results, applicable learnings, source bodies and a review checklist.")
+    p.add_argument("target", nargs="?", help="spec id, quick-<slug>, pr-<id>, symbol, file, module, or omit for working tree")
+    p.add_argument("--tokens", type=int, default=4000, help="token budget (default 4000, clamped to 1000..12000)")
+    p.add_argument("--reviewer", choices=["logic", "performance"], help="focus leads and learnings on one reviewer")
+    p.add_argument("--files", nargs="+", metavar="FILE", help="restrict the packet to these files")
+    p.add_argument("--base", metavar="REF", help="compare against this git ref when no change id is given")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("learnings", description="past decisions on review findings: each finding a person rejected,"
                                                 " with the reason. Later reviews read them first.")
     p.add_argument("action", nargs="?", choices=["list", "retire", "confirm"], default="list",
@@ -1062,8 +1179,8 @@ def _main(argv=None) -> int:
         sp.prog = f"leyline {name}"
     p = sub.choices["spec"]
     p.usage = "leyline spec {brief,verify,facts,finding,findings,resolve,forget} <target> [options]"
-    sub.choices["quick"].usage = ('leyline quick "<what>" --about NAME [NAME ...] [--tests FILE]\n'
-                                  '       leyline quick --done quick-<slug> --tests FILE [--coverage FILE]\n'
+    sub.choices["quick"].usage = ('leyline quick "<what>" --about NAME [NAME ...] [--plan FILE] [--tests FILE]\n'
+                                  '       leyline quick --done quick-<slug> --tests FILE [--coverage FILE] [--mutants FILE]\n'
                                   '       leyline quick --to-spec <spec id> quick-<slug>')
     args, extra = ap.parse_known_args(argv)
     if args.cmd is None:   # `leyline` alone: the help, not an error
@@ -1088,6 +1205,8 @@ def _main(argv=None) -> int:
         return _mutants(args)
     if args.cmd == "drift":
         return _drift(args)
+    if args.cmd == "audit":
+        return _audit(args)
     if args.cmd == "skills":
         from . import agent_skills
         return agent_skills.cli(args)

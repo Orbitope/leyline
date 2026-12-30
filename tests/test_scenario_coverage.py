@@ -178,7 +178,7 @@ def test_affected_tests_from_the_map_then_from_what_ran(tmp_path, monkeypatch):
     monkeypatch.chdir(root)
     code, out = run("affected-tests", "clamp-scale")
     assert code == 0, out
-    assert "chosen by the map" in out and f"cd {root} && pytest tests/test_ops.py::" in out
+    assert "chosen by the map" in out and f"cd {root} && pytest -rA tests/test_ops.py::" in out
     assert "its path on the map passes through the change: tests/test_ops.py::test_scale_by_a_factor" in out
     assert "is itself new or changed: tests/test_ops.py::test_negative_factor_gives_zero" in out
     con = store.connect(db)
@@ -189,7 +189,7 @@ def test_affected_tests_from_the_map_then_from_what_ran(tmp_path, monkeypatch):
     assert why == {"tests/test_ops.py::test_scale_by_a_factor": "ran the changed code when coverage was measured",
                    "tests/test_ops.py::test_negative_factor_gives_zero": "is itself new or changed"}
     assert r["commands"] == [{"runner": "pytest", "cwd": str(root), "tests": 2, "command":
-                              "pytest tests/test_ops.py::test_scale_by_a_factor tests/test_ops.py::test_negative_factor_gives_zero"}]
+                              "pytest -rA tests/test_ops.py::test_scale_by_a_factor tests/test_ops.py::test_negative_factor_gives_zero"}]
     # A measured run that left a test out: the map's path fills in for it. One that measured it running none of
     # the changed code leaves it out.
     ops = root / "src/calc/ops.py"
@@ -219,7 +219,7 @@ def test_a_command_runs_the_tests_from_where_it_says_when_pytest_ran_from_a_fold
     r = affected.select(con, "spec-clamp-scale")
     assert [t["pytest"] for t in r["tests"]] == ["backend/tests/test_ops.py::test_scale_by_a_factor"]
     assert r["commands"][0]["cwd"] == str(root)
-    assert r["commands"][0]["command"] == "pytest backend/tests/test_ops.py::test_scale_by_a_factor"
+    assert r["commands"][0]["command"] == "pytest -rA backend/tests/test_ops.py::test_scale_by_a_factor"
     assert [t["pytest"] for t in affected.measured_tests(con, [n for n in affected.change_code(con, "spec-clamp-scale")[0]])] \
         == ["backend/tests/test_ops.py::test_scale_by_a_factor"]
 
@@ -397,6 +397,6 @@ def test_a_pull_request_lists_the_tests_measured_running_its_change(tmp_path, mo
     code, page = run("pr", "main")
     assert code == 0, page
     assert "- Measured running the changed code (per-test coverage): `tests/test_use.py::test_count`." in page
-    assert "Run them: `pytest tests/test_use.py::test_count`" in page
+    assert "Run them: `pytest -rA tests/test_use.py::test_count`" in page
     r = pr.review(root / ".leyline/leyline.db", root, "main")
     assert [t["pytest"] for t in r["tests"]["measured_running_the_change"]] == ["tests/test_use.py::test_count"]

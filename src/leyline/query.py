@@ -643,15 +643,24 @@ def reaching(con, node_id: str, limit: int = 20) -> dict:
             "entries": listing([i for i in found if i not in tests and flows_of.get(i, (None, None))[1] == "entry"])}
 
 
-def impact(con, node_id: str, max_depth: int = 6, flows_limit: int = 40) -> dict:
-    """Everything that can reach a node through calls and channels, grouped by module, plus the
-    flows that pass through it (the first `flows_limit`, and their total). Use it before changing the node."""
-    row = _node(con, node_id)
-    if row is None:
-        return {"error": f"No node with id {node_id!r}."}
-    targets = {node_id} | {r[0] for r in con.execute(
-        "WITH RECURSIVE d(id) AS (SELECT ? UNION SELECT n.id FROM nodes n JOIN d ON n.parent_id = d.id)"
-        " SELECT id FROM d", (node_id,))}
+def impact_many(con, node_ids: list[str], max_depth: int = 6, flows_limit: int = 40) -> dict:
+    """Everything that can reach one or more nodes through calls and channels, merged and grouped by module,
+    plus the flows that pass through any of them."""
+    ids = list(dict.fromkeys(node_ids))
+    if not ids:
+        return {"error": "No node ids given."}
+    rows = {}
+    for nid in ids:
+        row = _node(con, nid)
+        if row is None:
+            return {"error": f"No node with id {nid!r}."}
+        rows[nid] = row
+    targets: set[str] = set()
+    for nid in ids:
+        targets.add(nid)
+        targets.update(r[0] for r in con.execute(
+            "WITH RECURSIVE d(id) AS (SELECT ? UNION SELECT n.id FROM nodes n JOIN d ON n.parent_id = d.id)"
+            " SELECT id FROM d", (nid,)))
     adj = _adjacency(con, reverse=True)
     from .change import enclosing
     shape = {r[0]: {"kind": r[1], "parent_id": r[2]} for r in con.execute("SELECT id, kind, parent_id FROM nodes")}
@@ -663,7 +672,6 @@ def impact(con, node_id: str, max_depth: int = 6, flows_limit: int = 40) -> dict
     dist: dict[str, int] = {t: 0 for t in targets}
 
     def lift(found, d):
-        # A nested function runs when the function it is defined in runs, so that function's callers reach it.
         more = []
         for i in found:
             for e in enclosing(shape, i):
@@ -684,7 +692,13 @@ def impact(con, node_id: str, max_depth: int = 6, flows_limit: int = 40) -> dict
         frontier, depth = lift(nxt, depth + 1), depth + 1
     reached = [i for i in dist if i not in targets]
     by_module: dict[str, dict] = {}
-    home = con.execute("SELECT module_id FROM ancestry WHERE node_id = ?", (node_id,)).fetchone()
+    home_mods = set()
+    home_repos = set()
+    for nid in ids:
+        home = con.execute("SELECT module_id FROM ancestry WHERE node_id = ?", (nid,)).fetchone()
+        if home and home[0]:
+            home_mods.add(home[0])
+        home_repos.add(rows[nid]["repo_id"])
     for i in reached:
         m = con.execute("SELECT module_id FROM ancestry WHERE node_id = ?", (i,)).fetchone()
         mod = (m[0] if m and m[0] else "?")
@@ -698,16 +712,25 @@ def impact(con, node_id: str, max_depth: int = 6, flows_limit: int = 40) -> dict
     marks = ",".join("?" * len(targets))
     through = [{"id": r["id"], "name": r["name"]} for r in con.execute(
         f"SELECT DISTINCT f.id, f.name FROM flows f JOIN flow_steps s ON s.flow_id = f.id"
-        f" WHERE s.callable_id IN ({marks}) ORDER BY f.name", list(targets))]
+        f" WHERE s.callable_id IN ({marks}) ORDER BY f.name", sorted(targets))]
     by_repo: dict[str, int] = defaultdict(int)
     for g in by_module.values():
         by_repo[g["repo"]] += g["count"]
-    return {"id": node_id, "reached_by": len(reached), "depth_limit": max_depth,
-            "crosses_module_boundary": any(m != (home[0] if home else None) for m in by_module),
-            "by_repo": dict(by_repo), "crosses_repo_boundary": any(r != row["repo_id"] for r in by_repo),
-            "by_module": sorted(by_module.values(), key=lambda g: -g["count"]),
-            "flows_through": {"total": len(through), "items": through[:flows_limit]},
-            "note": "Callers found from syntax. Code reached only through outside frameworks is not counted."}
+    out = {"id": ids[0], "reached_by": len(reached), "depth_limit": max_depth,
+           "crosses_module_boundary": any(m not in home_mods for m in by_module),
+           "by_repo": dict(by_repo), "crosses_repo_boundary": any(r not in home_repos for r in by_repo),
+           "by_module": sorted(by_module.values(), key=lambda g: -g["count"]),
+           "flows_through": {"total": len(through), "items": through[:flows_limit]},
+           "note": "Callers found from syntax. Code reached only through outside frameworks is not counted."}
+    if len(ids) > 1:
+        out["ids"] = ids
+    return out
+
+
+def impact(con, node_id: str, max_depth: int = 6, flows_limit: int = 40) -> dict:
+    """Everything that can reach a node through calls and channels, grouped by module, plus the
+    flows that pass through it (the first `flows_limit`, and their total). Use it before changing the node."""
+    return impact_many(con, [node_id], max_depth, flows_limit)
 
 
 def source(con, node_id: str, max_lines: int = 200) -> dict:

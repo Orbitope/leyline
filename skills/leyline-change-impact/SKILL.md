@@ -39,7 +39,8 @@ tell the user which is which.
    Give every target a `note` saying what changes there.
 7. **Read the result before reporting.** Check that `must_edit` makes sense. If it is empty for a
    breaking change, or huge for a small one, a target is probably wrong: fix it and call again.
-   Follow up with `impact` or `flow` on anything surprising.
+   Follow up with `impact` (pass `extra_nodes` to merge several targets in one call), `affected_tests`
+   (with `names` to select tests before a spec exists), or `flow` on anything surprising.
 8. **Report** in this order: what must be edited, the risks as flagged, the tests to run, what no
    test covers, and what Leyline could not see. Tell the user the view is saved under the title you
    gave it and appears in the map's Views tab after a refresh.

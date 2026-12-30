@@ -14,8 +14,10 @@ the spec was written, re-read only the change folder and `leyline.md`, and say i
 the review was not done by a fresh agent. Do one review per run: logic or performance.
 
 It works with the Leyline MCP server or with the `leyline` command alone. Without the server:
-`spec_review_facts` is `leyline spec facts <id> --reviewer logic` (or `performance`), which prints
-the same facts as JSON and records that the review ran; `spec_finding` is `leyline spec finding <id>
+`spec_review_facts` is `leyline spec facts <id> --reviewer logic` (or `performance`; add `--format md`
+for Markdown), which prints the same facts as JSON and records that the review ran; `audit_packet` is
+`leyline audit <id> --reviewer logic` for one budgeted packet containing non-empty leads, static hygiene
+checks, fresh mutant results, applicable learnings, and source bodies; `spec_finding` is `leyline spec finding <id>
 --reviewer logic --severity medium --claim "..." --evidence <node id> ... --proposal "..."`;
 `source`, `expand`, `search` and `impact` are `leyline source <name or id>`, `leyline expand <name or id>`,
 `leyline search <text>` and `leyline impact <name>`. If neither is there, say so and stop.
@@ -24,9 +26,10 @@ the same facts as JSON and records that the review ran; `spec_finding` is `leyli
 
 1. Read the change folder: `proposal.md`, the spec deltas, `tasks.md`, `leyline.md`. For a pull request,
    read its page (`.leyline/reviews/pr-<id>.md`) and the diff.
-2. Call `spec_review_facts` with the folder and `reviewer` (logic or performance). It returns what
-   the graph knows, arranged as the questions below, and records that your review ran, so a review
-   that files nothing still shows on the plan.
+2. Call `spec_review_facts` with the folder and `reviewer` (logic or performance), or call `audit_packet`
+   when you want static leads, hygiene checks, fresh mutant results, learnings, and source bodies in one
+   budgeted call. It returns what the graph knows, arranged as the questions below, and records that your
+   review ran, so a review that files nothing still shows on the plan.
    - Read `learnings_that_apply` first: past findings on this code that a person rejected, with their reason.
      A finding you file that repeats one comes back with `learned`; it is kept and marked on the page.
      A learning marked `stale` is about code that has changed since the decision (`edited` and `gone` name

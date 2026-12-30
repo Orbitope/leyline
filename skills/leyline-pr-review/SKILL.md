@@ -12,14 +12,16 @@ It works with the Leyline MCP server or with the `leyline` command alone:
 
 | MCP tool | Command |
 | --- | --- |
-| `review_pr` (`base`, `about`) | `leyline pr <base> --about "<title and description>"` |
+| `review_pr` (`base`, `about`, `mutants_path`) | `leyline pr <base> --about "<title and description>" [--mutants FILE] [--compact]` (`HEAD` checks the dirty working tree) |
 | `review_pr` (`github`) | `leyline pr --github <number>` |
-| `review_pr` (`gate_passed`, `blocking`) | `leyline pr <base> --gate` (exits 1 while something blocks) |
-| `spec_review_facts` | `leyline spec facts pr-<id> --reviewer logic` (or `performance`) |
+| `review_pr` (`gate_passed`, `blocking`) | `leyline pr <base> --gate` (exits 1 while something blocks; opt-in `hygiene` and `mutants` gates via `[pr] blocking`) |
+| `spec_review_facts` | `leyline spec facts pr-<id> --reviewer logic` (or `performance`; `--format md` for Markdown) |
+| `audit_packet` | `leyline audit pr-<id> --reviewer logic` (single budgeted packet with leads, hygiene, fresh mutants, learnings, and source bodies) |
+| `mutants` | `leyline mutants pr-<id>` (supports `--only`, `--workers N`, `--min-kill-rate R` in `run.py`) |
 | `spec_finding` | `leyline spec finding pr-<id> --reviewer logic --severity high --claim "..." --evidence <node id> --proposal "..."` |
 | `spec_findings` | `leyline spec findings pr-<id>` |
-| `affected_tests` | `leyline affected-tests pr-<id>` |
-| `source`, `expand`, `impact` | `leyline source <name or id>`, `leyline expand <name or id>`, `leyline impact <name>` |
+| `affected_tests` | `leyline affected-tests pr-<id>` (or `--about <names>`) |
+| `source`, `expand`, `impact` | `leyline source <name or id>`, `leyline expand <name or id>`, `leyline impact <name> [...]` |
 
 If neither is there, say so and stop.
 

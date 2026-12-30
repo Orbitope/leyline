@@ -12,11 +12,12 @@ It works with the Leyline MCP server or with the `leyline` command alone:
 
 | MCP tool | Command |
 | --- | --- |
-| `quick` (`what`, `names`, `test_output`) | `<test command> \| leyline quick "<what>" --about <names> --tests -` |
-| `quick` (`done`, `test_output`) | `<test command> \| leyline quick --done quick-<slug> --tests -` |
+| `quick` (`what`, `names`, `test_output`) | `<test command> \| leyline quick "<what>" --about <names> [--plan FILE] --tests -` (reuses unchanged baseline runs automatically; accepts JUnit XML) |
+| `quick` (`done`, `test_output`, `mutants_path`) | `<test command> \| leyline quick --done quick-<slug> [--mutants FILE] --tests -` |
 | `quick` (`done`, `names`) | `leyline quick --done quick-<slug> --about <name>` |
+| `mutants` | `leyline mutants quick-<slug>` (writes `.leyline/mutants/quick-<slug>/run.py`; pass `--workers N` when running) |
 | `search`, `expand`, `source` | `leyline search <text>`, `leyline expand <name or id>`, `leyline source <name or id>` |
-| `affected_tests` | `leyline affected-tests quick-<slug>` |
+| `affected_tests` | `leyline affected-tests quick-<slug>` (or `--about <names>`) |
 | none | `leyline quick --to-spec <id> quick-<slug>` |
 
 If neither is there, say so and stop.

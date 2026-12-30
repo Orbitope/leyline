@@ -240,6 +240,7 @@ To use it from an MCP client, register the command `leyline --db <path> serve`.
 
 ```bash
 leyline map flask/ werkzeug/        # one workspace; writes ./.leyline/leyline.db
+leyline map --add click/            # add another repository to the existing workspace
 leyline --db .leyline/leyline.db index werkzeug/   # re-indexes flask too
 ```
 
@@ -286,10 +287,11 @@ cloned. What such a repository holds is treated as its author's, not as Leyline'
   "Learnings added by this pull request, not applied", for the person to judge.
 - **An agent's paths stay inside the map.** The MCP tools that take a path (`map`'s `paths`, the change
   folder of `plan`, `check` and the `spec_*` tools, `affected_tests`, `drift`'s `path`, `review_pr`'s
-  `path`, a coverage file for `check`, `quick` or `coverage`) accept only paths inside the
-  repositories the store maps, or, before anything is mapped, the directory the server was started
-  in. An agent can be told which path to pass by text it read; the error says the person can run the
-  `leyline` command themselves, which takes any path.
+  `path`, `audit_packet`'s `target`, a coverage or mutants file for `check`, `quick`, `review_pr` or `coverage`)
+  accept only paths inside the repositories the store maps, operator-configured `LEYLINE_WORKSPACES`
+  directories, or, before anything is mapped, the directory the server was started in. An agent can be told
+  which path to pass by text it read; the error says the person can run the `leyline` command themselves, which
+  takes any path.
 
 ## How the pieces fit
 

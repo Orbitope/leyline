@@ -55,8 +55,11 @@ mcp = FastMCP(
         "6. `check` with the change and the test output from after. Report its verdict (`done_as_agreed`, `why_not`),"
         " not your own account.\n"
         "Every answer from `map`, `plan` and `check` ends with `next`: do that. `plan` and `check` re-map changed code"
-        " themselves. Node ids come from `search`, `overview` and `expand`; never guess one. Edges marked heuristic come"
-        " from syntax and can be wrong. Long lists are cut: `cut` says what was cut and `more` how to see the rest."
+        " themselves (pass `include_page=False` to omit the full `page` text when context is tight). `mutants` also"
+        " accepts `quick-<slug>` and `pr-<id>`, and `audit_packet` builds one budgeted review packet with static leads,"
+        " hygiene checks, fresh mutants, learnings and source bodies. Node ids come from `search`, `overview` and"
+        " `expand`; never guess one. Edges marked heuristic come from syntax and can be wrong. Long lists are cut:"
+        " `cut` says what was cut and `more` how to see the rest."
     ) + agent_skills.start_here(),
 )
 
@@ -125,12 +128,29 @@ def _roots() -> list[Path]:
         return []
 
 
+def _env_workspaces() -> list[Path]:
+    """Trusted workspace directories configured by the operator via LEYLINE_WORKSPACES (never from repo files)."""
+    raw = os.environ.get("LEYLINE_WORKSPACES", "")
+    out: list[Path] = []
+    for part in raw.split(os.pathsep):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            p = Path(part).resolve()
+            if p.is_dir():
+                out.append(p)
+        except (OSError, RuntimeError):
+            pass
+    return out
+
+
 def _outside(path, what: str) -> Optional[str]:
     """An error when a path an agent passed is outside the repositories the store maps (before anything is mapped,
-    the directory the server started in, and the repository it is a folder of). The agent may have read untrusted
-    text naming the path (map ~/, plan a folder elsewhere, import a file from anywhere); the person at the command
-    line is not limited."""
-    allowed = [*_roots(), _START, *([top] if (top := _start_repo()) and top != _START else [])]
+    the directory the server started in, the repository it is a folder of, and operator-configured LEYLINE_WORKSPACES).
+    The agent may have read untrusted text naming the path (map ~/, plan a folder elsewhere, import a file from
+    anywhere); the person at the command line is not limited."""
+    allowed = [*_roots(), *_env_workspaces(), _START, *([top] if (top := _start_repo()) and top != _START else [])]
     try:
         p = Path(path).resolve()
     except (OSError, RuntimeError):
@@ -410,11 +430,15 @@ def _found(text: str) -> tuple[str, Optional[dict]]:
 @_tool(name="map", needs_store=False, items=30)
 def map_code(paths: Annotated[Optional[list[str]], Field(description="Repository directories, absolute or relative to the"
                                                                      " server's directory. Several are mapped together as one"
-                                                                     " workspace. Leave out to map again what the store holds.")] = None) -> dict:
+                                                                     " workspace. Leave out to map again what the store holds.")] = None,
+             add: Annotated[bool, Field(description="Add the given directories to the existing workspace store instead of"
+                                                    " replacing it.")] = False) -> dict:
     """Loop step 1: index the code into the store this server reads. Call it once, when a tool says nothing is
-    mapped; a workspace of several repositories is named whole in that call. A folder inside a repository means the
-    repository. `plan` and `check` re-map changed code on their own. Returns what was found,
-    the map page a person can open, and `next`."""
+    mapped; a workspace of several repositories is named whole in that call (or grown later with `add=True`). A folder
+    inside a repository means the repository. `plan` and `check` re-map changed code on their own. Returns what was
+    found, the map page a person can open, and `next`."""
+    if add and not paths:
+        return {"error": "Pass one or more repository directories in `paths` when `add=True`."}
     for p in paths or []:
         if (why := _outside(p, "The directory")):
             return {"error": why}
@@ -446,15 +470,15 @@ def map_code(paths: Annotated[Optional[list[str]], Field(description="Repository
     # The old store stays the current one until this map has gone through: a checkout whose .leyline is tracked by git
     # is refused, and the server keeps reading what it read.
     target, other = _path(), None
-    if paths and len(paths) == 1:
+    if not add and paths and len(paths) == 1:
         here = Path(paths[0]).resolve()
         own = {_START, *([top] if (top := _start_repo()) else [])}
         other = None if here in own else str(here / loop.STORE)
         target = other or _home_store()
     with _lock:
         try:
-            m = loop.map_repos(paths or [], target)
-            if paths and len(paths) == 1:
+            m = loop.add_repos(target, paths) if add else loop.map_repos(paths or [], target)
+            if not add and paths and len(paths) == 1:
                 _moved[0] = other
         finally:
             _generation[0] += 1
@@ -477,7 +501,7 @@ def map_code(paths: Annotated[Optional[list[str]], Field(description="Repository
                    " leyline-explore-module skill to read each and name it with `name_part`; the tour and the outline"
                    " then say what each is for.")
     out = {**m, "summary": summary, "next": nxt}
-    if paths and len(paths) == 1:
+    if not add and paths and len(paths) == 1:
         out["store_note"] = (f"This server now reads {m['db']} (the checkout it mapped) until it restarts; after a restart"
                              f" `serve` finds the store from {_START}, where it was started."
                              if other else f"This server reads {m['db']}, the store it started with.")
@@ -485,16 +509,20 @@ def map_code(paths: Annotated[Optional[list[str]], Field(description="Repository
 
 
 @_tool(items=15, keep=("blocking", "decide", "notes", "tasks", "scenarios", "findings", "gaps", "next"),
+       budgeted=True,
        more="Lists were cut to keep this answer short; `cut` says which. `page` and the leyline.md it was written to"
             " (`written`) have the whole plan.")
 def plan(change: ChangeArg, test_output: TestOutput = None, test_results: TestResults = None,
          new_baseline: Annotated[bool, Field(description="Forget the picture of the code kept from the first plan and"
-                                                         " compare from the code as it is now. Only to start over.")] = False) -> dict:
+                                                         " compare from the code as it is now. Only to start over.")] = False,
+         include_page: Annotated[bool, Field(description="Include the full rendered leyline.md text in `page`. Set"
+                                                         " false to keep the answer compact.")] = True,
+         budget_tokens: Budget = None) -> dict:
     """Loop step 2, before any code is written; call again after every edit to the spec. Re-maps changed code,
     ties each task to code and each scenario to a test, and writes the plan page `leyline.md` into the change
-    folder (its text is `page`). `status.blocking` lists what must be fixed in the spec, or decided by the person,
-    before implementation; `next` says what to do. Pass the tests as they run now, before any edit, so `check`
-    can tell a test the change broke from one that already failed."""
+    folder (its text is `page` unless `include_page=False`). `status.blocking` lists what must be fixed in the spec,
+    or decided by the person, before implementation; `next` says what to do. Pass the tests as they run now, before
+    any edit, so `check` can tell a test the change broke from one that already failed."""
     folder, err = _change(change)
     if err:
         return {"error": err}
@@ -503,7 +531,7 @@ def plan(change: ChangeArg, test_output: TestOutput = None, test_results: TestRe
         return {"error": err}
     with _lock:
         try:
-            b = loop.plan(_path(), folder, results, new_baseline)
+            b = loop.plan(_path(), folder, results, new_baseline, page=include_page)
         finally:
             _generation[0] += 1
     if "error" in b:
@@ -511,11 +539,13 @@ def plan(change: ChangeArg, test_output: TestOutput = None, test_results: TestRe
     b["map_page"] = str(Path(b.pop("page")).resolve()) if b.get("page") else None
     status = spec_loop.brief_status(b)
     status["notes"] = [_for_agent(n) for n in status["notes"]]
-    return {"status": status, "next": loop.next_after_plan(b, change, for_agent=True),
-            "page": spec_loop.brief_text(b), **b}
+    out = {"status": status, "next": loop.next_after_plan(b, change, for_agent=True), **b}
+    if include_page:
+        out["page"] = spec_loop.brief_text(b)
+    return out
 
 
-@_tool(items=25, keep=("tasks", "scenarios", "why_not", "next"),
+@_tool(items=25, keep=("tasks", "scenarios", "why_not", "next"), budgeted=True,
        more="Lists were cut to keep this answer short; `cut` says which. leyline.md (`written`) has the whole verdict.")
 def check(change: ChangeArg, test_output: TestOutput = None, test_results: TestResults = None,
           coverage_path: Annotated[Optional[str], Field(description="Coverage measured on the same test run (pytest"
@@ -526,7 +556,10 @@ def check(change: ChangeArg, test_output: TestOutput = None, test_results: TestR
                                                                    " wrote (see the `mutants` tool): each scenario then"
                                                                    " says whether its own tests failed a mutant of the"
                                                                    " changed code, and one that did not is `unasserted`."
-                                                      )] = None) -> dict:
+                                                      )] = None,
+          include_page: Annotated[bool, Field(description="Include the full rendered leyline.md verdict text in `page`."
+                                                          " Set false to keep the answer compact.")] = True,
+          budget_tokens: Budget = None) -> dict:
     """Loop step 3, after the tasks are implemented. Re-maps the code, records the test run, and says whether the
     change was done as agreed: each task from what changed in the code, each scenario from its test's result,
     edits outside the spec, new links between modules, rules newly broken. Appends the verdict to `leyline.md`.
@@ -544,36 +577,43 @@ def check(change: ChangeArg, test_output: TestOutput = None, test_results: TestR
         return {"error": err}
     with _lock:
         try:
-            v = loop.check(_path(), folder, results, coverage_path, mutants_path)
+            v = loop.check(_path(), folder, results, coverage_path, mutants_path, page=include_page)
         finally:
             _generation[0] += 1
     if "error" in v:
         return v
     v["map_page"] = str(Path(v.pop("page")).resolve()) if v.get("page") else None
-    return {"done_as_agreed": v["done_as_agreed"], "why_not": v.get("why_not"),
-            "next": loop.next_after_check(v, change, for_agent=True), "page": spec_loop.verify_text(v), **v}
+    out = {"done_as_agreed": v["done_as_agreed"], "why_not": v.get("why_not"),
+           "next": loop.next_after_check(v, change, for_agent=True), **v}
+    if include_page:
+        out["page"] = spec_loop.verify_text(v)
+    return out
 
 
 @_tool(items=40, keep=("next",))
-def mutants(change: ChangeArg, max_mutants: Annotated[int, Field(ge=1, le=100, description="The most mutants in the plan.")] = 30) -> dict:
-    """A plan of small breaks of the code a spec change edited, to find scenarios whose own tests would pass whatever the
+def mutants(change: ChangeArg,
+            max_mutants: Annotated[int, Field(ge=1, le=100, description="The most mutants in the plan.")] = 30,
+            only: Annotated[Optional[list[str]], Field(description="Only mutate these functions or symbols.")] = None) -> dict:
+    """A plan of small breaks of the code a spec, quick or PR change edited, to find tests that would pass whatever the
     change did. Writes, under `.leyline/mutants/<change>/`, a patch for each mutant, `plan.json` (each mutant with the
     tests that reach its function, the scenarios' own first) and `run.py`, which someone runs (it runs the project's
     tests with each mutant applied, always puts the file back, and may be stopped and resumed). Leyline never runs it.
-    Then pass its `results.jsonl` to `check` as `mutants_path`. For a spec change only (not pr-<id> or quick-<slug>);
-    Python files first, other languages are named as having no operators."""
-    if re.match(r"(pr|quick)-", change):
-        return {"error": f"A mutation plan is for a spec change (an OpenSpec folder); {change} is not one."}
-    folder, err = _change(change)
-    if err:
-        return {"error": err}
+    Then pass its `results.jsonl` to `check`, `quick`, or `review_pr` as `mutants_path`. Python files first; other
+    languages are named as having no operators."""
+    if change.startswith(("pr-", "quick-")) and not Path(change).is_dir():
+        target: str | Path = change
+    else:
+        folder, err = _change(change)
+        if err:
+            return {"error": err}
+        target = folder
     from . import mutants as mutants_mod
     with _lock:
         try:
             loop.refresh(_path())     # the code as it is now
         finally:
             _generation[0] += 1
-    return mutants_mod.plan(_db(), folder, max_mutants)
+    return mutants_mod.plan(_db(), target, max_mutants, only=only)
 
 
 # -- looking around ---------------------------------------------------------------------------------
@@ -739,14 +779,20 @@ def trace(from_id: Annotated[str, Field(description="The function to start from:
 @_tool(budgeted=True)
 def impact(node_id: NodeId,
            max_depth: Annotated[int, Field(ge=1, le=20, description="How many calls back to follow.")] = 6,
-           limit: Limit = 15, budget_tokens: Budget = None) -> dict:
-    """What can reach a node: its callers, near and far, grouped by module (largest first), and the flows that
-    pass through it. Call it on what a change will touch before writing the spec. Read-only; `propose_change`
+           limit: Limit = 15, budget_tokens: Budget = None,
+           extra_nodes: Annotated[Optional[list[str]], Field(description="Additional node ids or names to merge into one"
+                                                                        " combined blast-radius query.")] = None) -> dict:
+    """What can reach one or more nodes: callers, near and far, grouped by module (largest first), and the flows that
+    pass through them. Call it on what a change will touch before writing the spec. Read-only; `propose_change`
     gives a fuller assessment and saves it as a view."""
-    node_id, err = _found(node_id)
-    if err:
-        return err
-    r = query.impact(_db(), node_id, max_depth, limit)
+    ids: list[str] = []
+    for raw in [node_id, *(extra_nodes or [])]:
+        nid, err = _found(raw)
+        if err:
+            return err
+        if nid not in ids:
+            ids.append(nid)
+    r = query.impact_many(_db(), ids, max_depth, limit)
     mods = r["by_module"]
     for m in mods:
         total = m.pop("direct_total", len(m["direct"]))
@@ -1078,13 +1124,24 @@ def coverage(node_id: Annotated[Optional[str], Field(description="A function: th
 
 
 @_tool(items=60, keep=("commands",))
-def affected_tests(change: Annotated[str, Field(description="The change: its folder or id (a planned spec), or a review"
-                                                            " id such as pr-123.")]) -> dict:
-    """The tests to run for a change, each with why, and `commands` that run them (pytest node ids,
+def affected_tests(change: Annotated[Optional[str], Field(description="The change: its folder or id (a planned spec), or a review"
+                                                                      " id such as pr-123. Omit when passing `names`.")] = None,
+                   names: Annotated[Optional[list[str]], Field(description="Symbols or files to select reaching tests for"
+                                                                           " directly, without a change id.")] = None) -> dict:
+    """The tests to run for a change or set of names, each with why, and `commands` that run them (pytest node ids,
     `npx vitest run <files>`, `npx jest --runTestsByPath <files>`, `go test -run`). With per-test coverage imported, the tests
     measured running the changed or must-edit code; otherwise, and for changed code no measured test ran, the tests
     whose path on the map passes through it. Run these, then pass their output to `check`."""
     from . import affected
+    if names:
+        with _lock:
+            try:
+                loop.refresh(_path())
+            finally:
+                _generation[0] += 1
+        return affected.select_names(_db(), names)
+    if not change:
+        return {"error": "Pass `change` or `names`."}
     folder = loop.find_change(change, _path())
     if folder is not None and (why := _outside(folder, "The change folder")):
         return {"error": why}
@@ -1108,11 +1165,12 @@ def spec_brief(change: ChangeArg,
     return spec_loop.brief(_db(), folder, new_baseline=new_baseline)
 
 
-@_tool(items=30)
+@_tool(items=30, budgeted=True)
 def spec_review_facts(change: ChangeArg,
                       reviewer: Annotated[Optional[Literal["logic", "performance"]],
                                           Field(description="Which review you are doing; recorded so the plan shows it"
-                                                            " ran, even if you file nothing.")] = None) -> dict:
+                                                            " ran, even if you file nothing.")] = None,
+                      budget_tokens: Budget = None) -> dict:
     """Review step, after `plan` and before code is written: what the map says about the change, arranged as the
     questions a logic reviewer and a performance reviewer must answer. Read the code behind anything suspicious
     (`source`, `expand`), then file each real problem with `spec_finding`."""
@@ -1141,7 +1199,9 @@ def review_pr(base: Annotated[Optional[str], Field(description="The branch the c
                                                                   " number, else the branch name.")] = None,
               path: Annotated[Optional[str], Field(description="The checkout, absolute or relative to the server's"
                                                                " directory. Default: the first repository the store"
-                                                               " maps.")] = None) -> dict:
+                                                               " maps.")] = None,
+              mutants_path: Annotated[Optional[str], Field(description="The results.jsonl written by `mutants` for this"
+                                                                       " PR (pr-<id>).")] = None) -> dict:
     """Review a change someone else wrote, with no spec: a branch or a pull request, checked out here. Maps the commit
     it left its base at, compares it with the checkout, and returns a page saying what changed, what it reaches and
     did not change (callers of a changed signature, the other ends of channels its edits touch, removed code still
@@ -1154,10 +1214,12 @@ def review_pr(base: Annotated[Optional[str], Field(description="The branch the c
     path = path or str(_home())
     if (why := _outside(path, "The checkout")):
         return {"error": why}
+    if mutants_path and (why := _outside(mutants_path, "The mutants file")):
+        return {"error": why}
     try:
         with _lock:
             try:
-                r = pr.review(_path(), Path(path), base, about or "", github, review_id)
+                r = pr.review(_path(), Path(path), base, about or "", github, review_id, mutants_file=mutants_path)
             finally:
                 _generation[0] += 1
     except pr.GitError as e:
@@ -1169,6 +1231,7 @@ def review_pr(base: Annotated[Optional[str], Field(description="The branch the c
             "gate": {"kinds": g["kinds"], "config": g["config"] or "the default", "notes": g["notes"]},
             "page": pr.text(r), "written": r["page"], "size": r["size"],
             "reaches": r["reaches"], "tests": r["tests"], "other_files": r["other_files"], "house_rules": r["house_rules"],
+            **{k: r[k] for k in ("mutants", "hygiene") if k in r},
             "next": ([f"Blocked: {g['next']}."] if not g["passed"] else [])
             + [f"Run the leyline-adversarial-review skill on {r['change_id']}: spec_review_facts with reviewer logic,"
                " then performance; file findings with spec_finding. Show the person the page."]}
@@ -1186,7 +1249,8 @@ def quick(what: Annotated[Optional[str], Field(description="Before the edit: the
                                                            " returned.")] = None,
           test_output: TestOutput = None, test_results: TestResults = None,
           coverage_path: Annotated[Optional[str], Field(description="With done: coverage measured on the same test run.")] = None,
-          change_id: Annotated[Optional[str], Field(description="Name it quick-<change_id>. Default: from the sentence.")] = None) -> dict:
+          change_id: Annotated[Optional[str], Field(description="Name it quick-<change_id>. Default: from the sentence.")] = None,
+          mutants_path: Annotated[Optional[str], Field(description="With done: results.jsonl from `mutants` for quick-<slug>.")] = None) -> dict:
     """A small change (a constant, one function and its caller) with no spec folder. Before editing, call it with
     `what`, `names` and the current test output: it says what the change touches, what must be edited with it, the
     channels it touches and the tests that run it, and keeps a baseline. After editing, call it with `done` and the
@@ -1194,6 +1258,8 @@ def quick(what: Annotated[Optional[str], Field(description="Before the edit: the
     edits outside the named code and the callers left broken. When `grown` is not empty, write a spec and use `plan`."""
     from . import quick as quick_mod
     if coverage_path and (why := _outside(coverage_path, "The coverage file")):
+        return {"error": why}
+    if mutants_path and (why := _outside(mutants_path, "The mutants file")):
         return {"error": why}
     results, err = _results(test_output, test_results)
     if err:
@@ -1203,11 +1269,13 @@ def quick(what: Annotated[Optional[str], Field(description="Before the edit: the
             if done:
                 if not Path(_path()).is_file():
                     return {"error": "Nothing is mapped here yet: call `quick` with `what` and `names` before editing."}
-                v = quick_mod.done(_path(), done if done.startswith("quick-") else "quick-" + done, results, coverage_path, names)
+                v = quick_mod.done(_path(), done if done.startswith("quick-") else "quick-" + done, results, coverage_path, names,
+                                   mutants_file=mutants_path)
                 if "error" in v:
                     return v
                 return {"done": v["done"], "page": quick_mod.done_text(v), "next": quick_mod.next_after_done(v, for_agent=True),
-                        **{k: v[k] for k in ("change_id", "items", "outside", "broken", "tests_broke", "ran", "grown")}}
+                        **{k: v[k] for k in ("change_id", "items", "outside", "broken", "tests_broke", "ran", "grown")},
+                        **{k: v[k] for k in ("mutants", "hygiene") if k in v}}
             if not what:
                 return {"error": "Pass `what` (the change in a sentence) and `names` before editing, or `done` after."}
             b = quick_mod.start(_path(), what, names, results, ".", change_id)
@@ -1295,25 +1363,52 @@ def spec_verify(change: ChangeArg,
 def drift(path: Annotated[Optional[str], Field(description="The repository or its openspec/ folder. Default: the"
                                                            " first mapped repository and every mapped repository.")] = None,
           accept: Annotated[bool, Field(description="Record the code as it is now as what the specs mean. Only when the"
-                                                    " person says the specs and the code agree.")] = False) -> dict:
+                                                    " person says the specs and the code agree.")] = False,
+          update: Annotated[bool, Field(description="Refresh ok/body hashes and clean unanchored names without accepting"
+                                                    " gone, renamed, moved, signature or ambiguous items.")] = False) -> dict:
     """Specs that no longer match the code: every backticked code name in the living specs (openspec/specs/) and in
     finished changes, compared with the map and with what it meant when the change was checked done. Each name is
     gone, renamed (to the name in `renamed.to`), moved, signature (changed), ambiguous (could now be several things),
     body (changed inside; not drift by itself) or ok. Re-maps changed code first. `fails` is true when something is
     gone, renamed or changed signature."""
     from . import drift as drift_mod
+    if accept and update:
+        return {"error": "`accept` and `update` cannot be used together."}
     if path is not None and (why := _outside(path, "The path")):
         return {"error": why}
     with _lock:
         try:
-            r = drift_mod.run(_path(), path if path is not None else _home(), accept)
+            r = drift_mod.run(_path(), path if path is not None else _home(), accept, do_update=update)
         finally:
             _generation[0] += 1
     groups = [{**g, "items": [{k: v for k, v in it.items() if k not in ("ids", "was_ids")} for it in g["items"]
                               if it["state"] != "ok"]} for g in r["groups"]]
     return {"fails": r["fails"], "counts": r["counts"], "page": drift_mod.text(r),
             "next": drift_mod.next_steps(r, for_agent=True), "groups": [g for g in groups if g["items"]],
-            **({"accepted": r["accepted"]} if "accepted" in r else {}), "problems": r["problems"]}
+            **({"accepted": r["accepted"]} if "accepted" in r else {}),
+            **({"updated": r["updated"]} if "updated" in r else {}), "problems": r["problems"]}
+
+
+@_tool(limit=48_000)
+def audit_packet(target: Annotated[Optional[str], Field(description="Spec id, quick-<slug>, pr-<id>, symbol, file,"
+                                                                    " module, or omit for working-tree changes.")] = None,
+                 budget_tokens: Annotated[Optional[int], Field(ge=1000, le=12000,
+                                                               description="Token budget for the packet (default 4000,"
+                                                                           " clamped to 1000..12000).")] = None,
+                 reviewer: Annotated[Optional[Literal["logic", "performance"]],
+                                     Field(description="Focus static leads and learnings on one reviewer.")] = None) -> dict:
+    """Build one budgeted review packet combining non-empty static leads, deterministic hygiene checks, fresh mutant
+    results, applicable learnings (stale ones highlighted), source bodies from the map, and a concise semantic review
+    checklist. Intended for an adversarial reviewer that wants code and evidence in a single call."""
+    from . import audit as audit_mod
+    if target and (Path(target).is_absolute() or Path(target).exists() or ".." in Path(target).parts):
+        if (why := _outside(target, "The target")):
+            return {"error": why}
+    with _lock:
+        try:
+            return audit_mod.build(_path(), target, budget_tokens or 4000, reviewer)
+        finally:
+            _generation[0] += 1
 
 
 # -- tours ----------------------------------------------------------------------------------------

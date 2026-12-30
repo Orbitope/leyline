@@ -225,6 +225,123 @@ def forget(db: str | Path, ids: list[str]) -> dict:
     return {**out, "said": said} if "error" not in out else out
 
 
+def _pkg_names(folder: Path) -> set[str]:
+    """Package/project names declared by pyproject.toml or package.json inside `folder`."""
+    names: set[str] = set()
+    py = folder / "pyproject.toml"
+    if py.is_file():
+        try:
+            text = py.read_text(encoding="utf-8", errors="replace")
+            import re
+            for m in re.finditer(r'^\s*name\s*=\s*["\']([^"\']+)["\']', text, re.M):
+                raw = m.group(1).strip().lower()
+                if raw:
+                    names.add(raw)
+                    names.add(raw.replace("-", "_"))
+        except OSError:
+            pass
+    pj = folder / "package.json"
+    if pj.is_file():
+        try:
+            data = json.loads(pj.read_text(encoding="utf-8", errors="replace"))
+            raw = str(data.get("name") or "").strip().lower() if isinstance(data, dict) else ""
+            if raw:
+                names.add(raw)
+                names.add(raw.lstrip("@").split("/")[-1])
+        except (OSError, ValueError, RecursionError):
+            pass
+    return names
+
+
+def discover_siblings(con) -> list[dict]:
+    """Scan up to 30 immediate sibling directories of mapped roots for related repositories."""
+    import re
+    roots = _roots(con)
+    if not roots:
+        return []
+    mapped = {p.resolve() for p in roots.values()}
+    ext_names = {
+        r[0].strip().lower().replace("-", "_")
+        for r in con.execute("SELECT name FROM nodes WHERE kind = 'external' AND layer = 'fact'")
+        if r[0]
+    }
+    own_pkgs: set[str] = set()
+    for p in mapped:
+        own_pkgs |= _pkg_names(p)
+        own_pkgs.add(p.name.lower())
+        own_pkgs.add(p.name.lower().replace("-", "_"))
+
+    parents = list(dict.fromkeys(p.parent for p in mapped))
+    checked = 0
+    hints: list[dict] = []
+    seen_paths: set[Path] = set()
+    for parent in parents:
+        if not parent.is_dir():
+            continue
+        try:
+            entries = sorted(parent.iterdir(), key=lambda x: x.name)
+        except OSError:
+            continue
+        for cand in entries:
+            if checked >= 30:
+                break
+            if cand.name.startswith(".") or not cand.is_dir():
+                continue
+            try:
+                rcand = cand.resolve()
+            except OSError:
+                continue
+            if rcand in mapped or rcand in seen_paths:
+                continue
+            if not ((cand / ".git").exists() or (cand / "pyproject.toml").is_file() or (cand / "package.json").is_file()):
+                continue
+            checked += 1
+            seen_paths.add(rcand)
+            sib_pkgs = _pkg_names(cand) | {cand.name.lower(), cand.name.lower().replace("-", "_")}
+            matched_ext = sorted(p for p in sib_pkgs if p in ext_names or p.replace("-", "_") in ext_names)
+            if matched_ext:
+                hints.append({"path": str(rcand), "name": cand.name,
+                              "why": f"provides external `{matched_ext[0]}`"})
+                continue
+            # Reverse check: sibling's manifest references one of our mapped packages
+            manifest_text = ""
+            for mf in (cand / "pyproject.toml", cand / "package.json"):
+                if mf.is_file():
+                    try:
+                        manifest_text += "\n" + mf.read_text(encoding="utf-8", errors="replace").lower()
+                    except OSError:
+                        pass
+            hit_own = next(
+                (p for p in sorted(own_pkgs) if len(p) >= 3 and re.search(rf'["\'\s]{re.escape(p)}(?:["\'\s><=~!,])', manifest_text)),
+                None,
+            )
+            if hit_own:
+                hints.append({"path": str(rcand), "name": cand.name,
+                              "why": f"references `{hit_own}`"})
+            if len(hints) >= 5:
+                return hints
+    return hints[:5]
+
+
+def add_repos(db: str | Path, paths: list[str], exact: str = "auto", scip: Optional[list[str]] = None,
+              page: bool = True, full: bool = False) -> dict:
+    """Append repositories to an existing store (deduplicated) and re-map the workspace together."""
+    existing: list[str] = []
+    if Path(db).is_file():
+        con = store.connect(db)
+        try:
+            existing = [str(p.resolve()) for p in _roots(con).values()]
+        finally:
+            con.close()
+    merged: list[str] = []
+    seen: set[str] = set()
+    for p in [*existing, *[str(Path(x).resolve()) for x in paths]]:
+        if p not in seen:
+            seen.add(p)
+            merged.append(p)
+    return map_repos(merged, db, exact=exact, scip=scip, page=page, full=full)
+
+
 def map_repos(paths: Optional[list[str]], db: str | Path, repo_id: Optional[str] = None, exact: str = "auto",
               scip: Optional[list[str]] = None, page: bool = True, full: bool = False) -> dict:
     """Index, write the browsable map page next to the store, and count what was found. With no paths, map
@@ -261,7 +378,8 @@ def map_repos(paths: Optional[list[str]], db: str | Path, repo_id: Optional[str]
                "timing": stats.get("timing", {}), "exact": {k: v for k, v in stats.items() if k.startswith("exact:")},
                "left_out": _left_out(stats.get("left_out") or {}),
                "changes": sum(1 for root in _roots(con).values() for c in (root / "openspec" / "changes").glob("*")
-                              if c.is_dir() and c.name != "archive")}
+                              if c.is_dir() and c.name != "archive"),
+               "sibling_hints": discover_siblings(con)}
         if page:
             out["page"] = str(write_page(con, db, always=True, parts=parts))
     finally:
@@ -370,6 +488,9 @@ def map_text(m: dict) -> str:
     L.append(f"Store: {Path(m['db']).as_posix()}")
     if m.get("page"):
         L.append(f"Map page: {Path(m['page']).as_posix()} (open it in a browser)")
+    if m.get("sibling_hints"):
+        hints = ", ".join(f"{h['name']} ({h['why']})" for h in m["sibling_hints"][:3])
+        L.append(f"Related sibling repos (add with `leyline map --add <path>`): {hints}")
     if m.get("changes"):
         nxt = ("Next: `leyline plan <id>` on a change under openspec/changes/, or write a new one there (ask your agent;"
                " the leyline-spec skill says how). To look around first: `leyline tour`, or `leyline show <name>`.")
@@ -412,7 +533,8 @@ def unmapped(con) -> Optional[dict]:
 
 
 # -- plan -----------------------------------------------------------------------------------------
-def plan(db: str | Path, change_dir: str | Path, results: Optional[list[dict]] = None, new_baseline: bool = False) -> dict:
+def plan(db: str | Path, change_dir: str | Path, results: Optional[list[dict]] = None, new_baseline: bool = False,
+         page: bool = False) -> dict:
     """Bring the map up to date, write the brief, and record the tests as they pass before the change."""
     reindexed = refresh(db)
     con = store.connect(db)
@@ -432,18 +554,27 @@ def plan(db: str | Path, change_dir: str | Path, results: Optional[list[dict]] =
         # Results passed in are the start only while the code is as it was when first planned (or a new baseline is
         # taken now). They are recorded before the brief, which reads them to find tests the map does not know.
         kept = not new_baseline and diff.snapshot_path(con, cid).exists() and diff.moved_on(con, cid)
-        recorded = _record(con, spec.run_label(cid, "before"), results) if results is not None and not kept else None
+        before_label = spec.run_label(cid, "before")
+        recorded = _record(con, before_label, results) if results is not None and not kept else None
+        reused = None
+        if results is None and not kept:
+            has_before = con.execute("SELECT 1 FROM test_results WHERE run = ? LIMIT 1", (before_label,)).fetchone() is not None
+            if not has_before:
+                reused = diff.reuse_tests(con, before_label, diff._fingerprint(con))
         b = spec.brief(con, change_dir, new_baseline=new_baseline)
         if "error" in b:
             return b
         b["reindexed"] = bool(reindexed)
+        if reused:
+            b["tests_reused"] = reused
         if results is not None:
             # The code has moved on since the first plan: these results would describe the change, not the start.
             b["tests_recorded"] = recorded or {"error": "The code has changed since the first plan, so these results are not"
                                                         " a baseline. Pass them to `leyline check` instead."}
-        page = write_page(con, db, b["change_id"])   # after leyline.md is final, since the page embeds it
         if page:
-            b["page"] = str(page)
+            map_page = write_page(con, db, b["change_id"])   # after leyline.md is final, since the page embeds it
+            if map_page:
+                b["page"] = str(map_page)
     finally:
         con.close()
     return b
@@ -456,6 +587,10 @@ def plan_text(b: dict, name: str) -> str:
         L.append(t["error"] if "error" in t else
                  f"Recorded the tests as they are before the change: {diff.recorded_text(t)}"
                  f" ({t['on_map']} named like tests on the map).")
+    elif b.get("tests_reused"):
+        r = b["tests_reused"]
+        L.append(f"Reused the test baseline from {r['reused_from']} (unchanged code): {diff.recorded_text(r)}"
+                 f" ({r['on_map']} named like tests on the map).")
     if b.get("reindexed"):
         L.append("The code had changed since it was mapped, so it was mapped again first.")
     if b.get("baseline") == "kept":
@@ -463,6 +598,32 @@ def plan_text(b: dict, name: str) -> str:
     L.append(f"Written to {_show(b['written'])}" if b.get("written") else f"Not written: {b.get('not_written')}")
     if b.get("page"):
         L.append(f"Map page: {_show(b['page'])} (opens on this change)")
+    L += ["", *next_after_plan(b, name)]
+    return "\n".join(L)
+
+
+def plan_compact(b: dict, name: str) -> str:
+    """Short plan output for agents: state, summary, blocking, uncovered/must-agree, written path, and Next."""
+    st = spec.brief_status(b)
+    L = [f"# {b['title']}", spec._state_line(b), spec._plain_summary(b)]
+    if st["blocking"]:
+        L += ["", "Blocking:"] + [f"- {g}" for g in st["blocking"][:12]]
+        if len(st["blocking"]) > 12:
+            L.append(f"- and {len(st['blocking']) - 12} more")
+    if b.get("must_edit_uncovered"):
+        L += ["", "Must edit (uncovered): " + ", ".join(m["name"] for m in b["must_edit_uncovered"][:10])]
+    if b.get("must_agree"):
+        L += ["Must agree (channels): " + ", ".join(x["name"] for x in b["must_agree"][:10])]
+    t = b.get("tests_recorded")
+    if t:
+        L.append(t["error"] if "error" in t else f"Tests before: {diff.recorded_text(t)} ({t['on_map']} on map).")
+    elif b.get("tests_reused"):
+        r = b["tests_reused"]
+        L.append(f"Reused the test baseline from {r['reused_from']} (unchanged code): {diff.recorded_text(r)}.")
+    if b.get("written"):
+        L.append(f"Written to {_show(b['written'])}")
+    elif b.get("not_written"):
+        L.append(f"Not written: {b['not_written']}")
     L += ["", *next_after_plan(b, name)]
     return "\n".join(L)
 
@@ -522,7 +683,8 @@ def next_after_plan(b: dict, name: str, for_agent: bool = False) -> list[str]:
 
 # -- check ----------------------------------------------------------------------------------------
 def check(db: str | Path, change_dir: str | Path, results: Optional[list[dict]] = None,
-          coverage_file: Optional[str | Path] = None, mutants_file: Optional[str | Path] = None) -> dict:
+          coverage_file: Optional[str | Path] = None, mutants_file: Optional[str | Path] = None,
+          page: bool = False) -> dict:
     """After the change: re-index if the code moved, record the test results, and verify against the plan.
     `coverage_file`, measured on the same run, is imported after the re-index so its lines land on the new code.
     `mutants_file`, the results of the change's mutation plan (`leyline mutants`), says whether each scenario's own tests
@@ -566,12 +728,56 @@ def check(db: str | Path, change_dir: str | Path, results: Optional[list[dict]] 
         v["tests_recorded"] = recorded
         v["tests_old"] = old
         v["tests_missing"] = not has(after)
-        page = write_page(con, db, v["change_id"])
         if page:
-            v["page"] = str(page)
+            map_page = write_page(con, db, v["change_id"])
+            if map_page:
+                v["page"] = str(map_page)
     finally:
         con.close()
     return v
+
+
+def check_compact(v: dict, name: str) -> str:
+    """Short check output for agents: verdict, non-proven items, drift/deps/rules, tests delta, mutants, hygiene, written, Next."""
+    info = v.get("verdicts") or {}
+    L = [f"Check of: {v['title']}", spec.check_state(v)]
+    if info:
+        L.append(f"Verdicts: {verdicts.summary_line(info['counts']) or 'nothing to judge'}. " + verdicts.blocking_line(info))
+    odd = [(t["key"], "task", t.get("verdict"), t.get("verdict_why") or ", ".join(t.get("missing") or []))
+           for t in v["tasks"] if t.get("verdict") != verdicts.PROVEN]
+    odd += [(s["name"], "scenario", s.get("verdict"), s.get("verdict_why") or s["state"])
+            for s in v["scenarios"] if s.get("verdict") != verdicts.PROVEN]
+    if odd:
+        L += ["", "Not proven:"] + [f"- {kind} {key} ({vd}): {why}" for key, kind, vd, why in odd[:15]]
+        if len(odd) > 15:
+            L.append(f"- and {len(odd) - 15} more")
+    if v["drift"]:
+        L += ["", "Outside the spec: " + ", ".join(n["name"] for n in v["drift"][:10])
+              + (f" and {len(v['drift']) - 10} more" if len(v["drift"]) > 10 else "")]
+    if v["new_dependencies"]:
+        L.append("New links between modules: " + ", ".join(f"{d['from']}->{d['to']}" for d in v["new_dependencies"][:8]))
+    if v["rules_newly_failing"]:
+        L.append("Rules newly failing: " + ", ".join(f"{r['kind']} {r['from']}" for r in v["rules_newly_failing"][:8]))
+    if v.get("tests"):
+        t = v["tests"]
+        L.append(f"Tests: {diff.passed_pair_text(t['before'], t['after'])}.")
+    elif v.get("after_tests"):
+        L.append(f"Tests: {diff.passed_text(v['after_tests'])} after the change.")
+    if v.get("mutants"):
+        m = v["mutants"]
+        if m.get("effective"):
+            L.append(f"Mutants: {m['killed']}/{m['effective']} killed ({m['kill_rate']:.0%}), {len(m['survived'])} survived.")
+        else:
+            L.append(f"Mutants: {m['count']} planned, {m['run']} run, {len(m['survived'])} survived.")
+    if v.get("hygiene"):
+        L.append(f"Hygiene leads ({len(v['hygiene'])}): " + "; ".join(
+            f"{h['kind']} at {h['path']}:{h['line']}" for h in v["hygiene"][:6]))
+    if v.get("written"):
+        L.append(f"Written to {_show(v['written'])}")
+    elif v.get("not_written"):
+        L.append(f"Not written: {v['not_written']}")
+    L += ["", *next_after_check(v, name)]
+    return "\n".join(L)
 
 
 def check_text(v: dict, name: str) -> str:
@@ -599,11 +805,17 @@ def check_text(v: dict, name: str) -> str:
 def _unasserted_note(v: dict, name: str, for_agent: bool) -> str:
     """For `Next:`: the scenarios whose own tests failed no mutant of the code they reach, and what to do."""
     odd = [f"\"{s['name']}\"" for s in v["scenarios"] if s.get("verdict") == verdicts.UNASSERTED]
+    md = v.get("mutants") or {}
     if not odd:
+        if md.get("survived_count", 0) > 0 and md.get("kill_rate") is not None:
+            return (f" Mutant kill rate is {md['kill_rate']:.1%} ({md['killed']}/{md['effective']});"
+                    f" {md['survived_count']} mutant{'s' if md['survived_count'] != 1 else ''} survived.")
         return ""
     many = len(odd) > 1
+    rate = (f" (kill rate {md['kill_rate']:.1%}: {md['killed']}/{md['effective']})"
+            if md.get("kill_rate") is not None and md.get("survived_count", 0) > 0 else "")
     return (f" Scenario{'s' if many else ''} {', '.join(odd[:3])}{' and more' if len(odd) > 3 else ''} pass{'' if many else 'es'}"
-            f" but {'their tests' if many else 'its test'} failed none of the mutants of the changed code it reaches, so"
+            f" but {'their tests' if many else 'its test'} failed none of the mutants of the changed code it reaches{rate}, so"
             f" {'they' if many else 'it'} would pass whatever the change did: strengthen {'them' if many else 'it'}, run the"
             " mutation plan again" + ("" if for_agent else f" (`python .leyline/mutants/{name}/run.py`)")
             + (" and call `check` with mutants_path." if for_agent else f" and check with `--mutants`."))

@@ -19,17 +19,18 @@ command for each tool this skill names:
 
 | MCP tool | Command |
 | --- | --- |
-| `map` | `leyline map <repo>` |
-| `plan` (with `test_output`) | `<test command> \| leyline plan <id> --tests -` (`--new-baseline` for `new_baseline`) |
-| `check` (with `test_output`) | `<test command> \| leyline check <id> --tests -` |
-| `overview`, `search`, `expand`, `impact`, `source` | `leyline overview`, `leyline search <text>`, `leyline expand <name or id>`, `leyline impact <name>`, `leyline source <name or id>` |
-| `spec_review_facts` | `leyline spec facts <id> --reviewer logic` (or `performance`) |
+| `map` | `leyline map <repo>` (`--add <repo>` to add to an existing workspace) |
+| `plan` (with `test_output`) | `<test command> \| leyline plan <id> --tests -` (`--new-baseline`; `--compact` / `include_page=False` for compact output; `--page` generates `.leyline/map.html`) |
+| `check` (with `test_output`) | `<test command> \| leyline check <id> --tests -` (`--compact` / `include_page=False`; `--page` generates `.leyline/map.html`) |
+| `overview`, `search`, `expand`, `impact`, `source` | `leyline overview`, `leyline search <text>`, `leyline expand <name or id>`, `leyline impact <name> [...]`, `leyline source <name or id>` |
+| `spec_review_facts` | `leyline spec facts <id> --reviewer logic` (or `performance`; `--format md` for Markdown) |
+| `audit_packet` | `leyline audit <id> --reviewer logic --tokens 4000` (one budgeted packet with leads, hygiene, fresh mutants, learnings, and source bodies) |
 | `spec_finding` | `leyline spec finding <id> --reviewer logic --severity medium --claim "..." --evidence <node id> --proposal "..."` |
 | `spec_findings`, `spec_resolve` | `leyline spec findings <id>`, `leyline spec resolve <finding id> accepted\|rejected\|deferred "why"` |
 | `check` (with `coverage_path`) | `... \| leyline check <id> --tests - --coverage .coverage` (per-test coverage: `pytest --cov --cov-context=test`) |
-| `affected_tests` | `leyline affected-tests <id>`: the tests to run for the change, as a command |
-| `mutants` | `leyline mutants <id>`: a plan of small breaks of the code the change edited; run `python .leyline/mutants/<id>/run.py`, then `check` with `mutants_path` (`--mutants`) |
-| `drift` (`accept`) | `leyline drift` (`--accept`) |
+| `affected_tests` | `leyline affected-tests <id>` (or `--about <names>`): the tests to run for the change, as a command (`pytest -rA ...`) |
+| `mutants` | `leyline mutants <id>` (also `quick-<slug>`, `pr-<id>`, `--only`, `--files`, `--since`, `--all-lines`): run `python .leyline/mutants/<id>/run.py` (`--workers N`, `--min-kill-rate R`), then `check` with `mutants_path` (`--mutants`) |
+| `drift` (`accept`, `update`) | `leyline drift` (`--accept`, `--update`, `--no-refresh`, `--compact`) |
 
 Where this skill says a result field (`next`, `status.blocking`, `page`), the command prints the same
 thing: the `Next:` line, the "Before implementation" list, and the plan itself. If neither the server nor

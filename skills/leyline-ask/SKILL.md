@@ -11,10 +11,12 @@ It works with the Leyline MCP server or with the `leyline` command alone:
 
 | MCP tool | Command |
 | --- | --- |
-| `map` | `leyline map <repo>` |
+| `map` (`add`) | `leyline map <repo>` (`--add <repo>` to add to an existing workspace) |
 | `overview`, `search`, `expand`, `source` | `leyline overview`, `leyline search <text>`, `leyline show <name or id>` (`expand --json` for every field), `leyline source <name or id>` |
 | `neighbors` | `leyline neighbors <name or id> --direction in --kinds calls` |
-| `impact` | `leyline impact <name or id>` |
+| `impact` (`extra_nodes`) | `leyline impact <name or id> [more ...]` |
+| `affected_tests` (`names`) | `leyline affected-tests --about <names>` |
+| `audit_packet` | `leyline audit <target> --tokens 4000` (static leads, hygiene checks, fresh mutants, learnings, and source bodies) |
 | `context` | `leyline context <name, path or id> --tokens 2000` (`--bodies` adds the code: the focus's body, the types it takes and the lines around each call to it) |
 | `module_outline` | `leyline outline [module]` |
 | `tours`, `tour` | `leyline tour` (the orientation tour: what this is and where to start reading) |

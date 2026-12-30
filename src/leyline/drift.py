@@ -124,13 +124,13 @@ def _row(con, node_id: str):
                        " FROM nodes WHERE id = ?", (node_id,)).fetchone()
 
 
-def _shape(con, r) -> Optional[str]:
+def _shape(con, r, roots: Optional[dict] = None) -> Optional[str]:
     """A hash of a node's text with its name taken out where it is declared (lines stripped, as the content hash
     strips them), so a function renamed and otherwise untouched hashes the same. None for a file or module, or
     text not on disk."""
     if r["kind"] in ("file", "module", "repo") or not r["span_start"] or not r["path"]:
         return None
-    root = store.roots(con).get(r["repo_id"])
+    root = (roots if roots is not None else store.roots(con)).get(r["repo_id"])
     if root is None:
         return None
     f = root / r["path"]
@@ -169,7 +169,7 @@ def _declaration(con, r) -> tuple[Optional[str], Optional[list[str]]]:
     return " ".join((text or r["name"]).split()), members
 
 
-def fingerprint(con, names, node_id: str) -> Optional[dict]:
+def fingerprint(con, names, node_id: str, roots: Optional[dict] = None) -> Optional[dict]:
     r = _row(con, node_id)
     if r is None:
         return None
@@ -179,7 +179,7 @@ def fingerprint(con, names, node_id: str) -> Optional[dict]:
            "decl_hash": _h(decl) if decl is not None else None, "body_hash": r["content_hash"]}
     if members is not None:
         out["members"] = members
-    shape = _shape(con, r)   # the body without the name: a rename keeps it (see renamed())
+    shape = _shape(con, r, roots=roots)   # the body without the name: a rename keeps it (see renamed())
     if shape is not None:
         out["shape_hash"] = shape
     return out
@@ -304,7 +304,8 @@ class _Map:
         self.con = con
         self.names = spec._Names(con)
         self._snaps: dict = {}   # change -> its baseline, opened once (leyline.renames)
-        self.repos = list(store.roots(con)) or sorted({r["id"].split(":", 1)[0] for r in self.names.rows})
+        self.roots = store.roots(con)
+        self.repos = list(self.roots) or sorted({r["id"].split(":", 1)[0] for r in self.names.rows})
         self.claimed: set = set()   # nodes some anchor still finds: not what another name was renamed to
         self._git = None
 
@@ -312,7 +313,7 @@ class _Map:
         """What git says about the mapped repositories (leyline.renames.Git), or None when none is a git repository."""
         if self._git is None:
             from .renames import Git
-            self._git = Git(list(store.roots(self.con).values()))
+            self._git = Git(list(self.roots.values()))
         return self._git if self._git.repos else None
 
     def find(self, a: dict) -> Optional[str]:
@@ -344,7 +345,7 @@ def _same_thing(m: _Map, a: dict, taken: set) -> Optional[str]:
     else the one node of the same name and kind with the same body or declaration."""
     r = m.names.resolve(a["written"])
     cands = [i for i in r.get("ids", []) if i not in taken]
-    fps = {i: fingerprint(m.con, m.names, i) for i in cands}
+    fps = {i: fingerprint(m.con, m.names, i, roots=m.roots) for i in cands}
     same_kind = [i for i in cands if fps[i] and fps[i]["kind"] == a["kind"]]
     for test in ("label", "decl_hash", "body_hash"):
         hit = [i for i in same_kind if fps[i][test] == a.get(test)]
@@ -356,7 +357,7 @@ def _same_thing(m: _Map, a: dict, taken: set) -> Optional[str]:
     for row in m.names.by_name.get(a.get("name") or a["written"].split(".")[-1], []):
         if row["kind"] != a["kind"] or row["id"] in taken:
             continue
-        fp = fingerprint(m.con, m.names, row["id"])
+        fp = fingerprint(m.con, m.names, row["id"], roots=m.roots)
         if fp and (fp["body_hash"] == a.get("body_hash") or fp["decl_hash"] == a.get("decl_hash")):
             hits.append(row["id"])
     return hits[0] if len(hits) == 1 else None
@@ -376,7 +377,7 @@ def judge(m: _Map, written: str, anchors: list[dict], key: Optional[str] = None)
             continue
         taken.add(i)
         item["ids"].append(i)
-        fp = fingerprint(m.con, m.names, i)
+        fp = fingerprint(m.con, m.names, i, roots=m.roots)
         if fp["path"] != a["path"] or fp["label"] != a["label"]:
             item.setdefault("moved", {"to": fp["label"], "to_path": fp["path"], "was": a["label"], "was_path": a["path"]})
         lost = sorted(set(a.get("members") or []) - set(fp.get("members") or [])) if a.get("members") is not None else []
@@ -555,7 +556,7 @@ def _accept(con, dirs: list[Path], m) -> dict:
                     i = m.find(a) or _same_thing(m, a, taken)
                     if i and i not in taken:
                         taken.add(i)
-                        fresh.append(_anchor(w, a.get("from") or [], fingerprint(con, m.names, i)))
+                        fresh.append(_anchor(w, a.get("from") or [], fingerprint(con, m.names, i, roots=m.roots)))
                     elif i is None:
                         fresh.append(a)
             fresh.sort(key=lambda a: (a["written"], a["node"]))
@@ -574,20 +575,86 @@ def _accept(con, dirs: list[Path], m) -> dict:
     return done
 
 
-def run(db: str | Path, path: Optional[str | Path] = None, do_accept: bool = False) -> dict:
-    """`leyline drift`: bring the map up to date, then compare every spec's code names with it."""
+def update_matching(con, dirs: list[Path]) -> dict:
+    """Refresh body hashes and record newly anchored clean names for living specs and anchored changes
+    without accepting gone, renamed, signature, moved, or ambiguous drift."""
+    m = _Map(con)
+    try:
+        return _update_matching(con, dirs, m)
+    finally:
+        m.close()
+
+
+def _update_matching(con, dirs: list[Path], m: _Map) -> dict:
+    done = {}
+    for osd in dirs:
+        anchors, _ = load(con, osd)
+        for key, e in sorted(anchors.items()):
+            if key.startswith("specs/"):
+                continue
+            fresh = []
+            by_w: dict[str, list[dict]] = defaultdict(list)
+            for a in e.get("anchors") or []:
+                by_w[a["written"]].append(a)
+            for w, xs in sorted(by_w.items()):
+                it = judge(m, w, xs, key)
+                if it["state"] in ("ok", "body") and len(it["ids"]) == len(xs):
+                    for a, i in zip(xs, it["ids"]):
+                        fp = fingerprint(con, m.names, i, roots=m.roots)
+                        fresh.append(_anchor(w, a.get("from") or [], fp) if fp is not None else a)
+                else:
+                    fresh.extend(xs)
+            fresh.sort(key=lambda a: (a["written"], a["node"]))
+            done[key] = _put(con, osd, key, fresh)["count"]
+        for f in sorted((osd / "specs").rglob("spec.md")) if (osd / "specs").is_dir() else []:
+            cap = f.parent.relative_to(osd / "specs").as_posix()
+            key = f"specs/{cap}"
+            src = f"specs/{cap}/spec.md"
+            written = _code_names(f.read_text(encoding="utf-8", errors="replace"))
+            existing = anchors.get(key, {}).get("anchors") or []
+            by_w = defaultdict(list)
+            for a in existing:
+                by_w[a["written"]].append(a)
+            fresh = []
+            for w in sorted(set(written)):
+                xs = by_w.get(w) or []
+                if xs:
+                    it = judge(m, w, xs, key)
+                    if it["state"] in ("ok", "body") and len(it["ids"]) == len(xs):
+                        for a, i in zip(xs, it["ids"]):
+                            fp = fingerprint(con, m.names, i, roots=m.roots)
+                            fresh.append(_anchor(w, a.get("from") or [src], fp) if fp is not None else a)
+                    else:
+                        fresh.extend(xs)
+                else:
+                    r = m.names.resolve(w)
+                    for i in r.get("ids", []):
+                        fp = fingerprint(con, m.names, i, roots=m.roots)
+                        if fp is not None:
+                            fresh.append(_anchor(w, [src], fp))
+            fresh.sort(key=lambda a: (a["written"], a["node"]))
+            done[key] = _put(con, osd, key, fresh)["count"]
+    return done
+
+
+def run(db: str | Path, path: Optional[str | Path] = None, do_accept: bool = False,
+        do_refresh: bool = True, do_update: bool = False) -> dict:
+    """`leyline drift`: bring the map up to date (unless do_refresh=False), then compare every spec's code names with it."""
     from . import loop
-    reindexed = loop.refresh(db)
+    reindexed = loop.refresh(db) if do_refresh else False
     con = store.connect(db)
     try:
         dirs = places(con, path if path is not None else Path.cwd())
         accepted = accept(con, dirs) if do_accept else None
+        updated = update_matching(con, dirs) if do_update and not do_accept else None
         out = report(con, dirs)
     finally:
         con.close()
     out["reindexed"] = bool(reindexed)
     if accepted is not None:
         out["accepted"] = accepted
+    if updated is not None:
+        out["updated"] = updated
     return out
 
 
@@ -688,6 +755,31 @@ def text(r: dict) -> str:
     if r.get("accepted") is not None:
         L.append(f"Recorded the code as it is now for {spec._n(len(r['accepted']), 'spec or change', 'specs and changes')}"
                  f" ({sum(r['accepted'].values())} names) in openspec/{ANCHOR_FILE}.")
+    if r.get("updated") is not None:
+        L.append(f"Updated matching anchors (without accepting drift) for {spec._n(len(r['updated']), 'spec or change', 'specs and changes')}"
+                 f" ({sum(r['updated'].values())} names) in openspec/{ANCHOR_FILE}.")
+    return "\n".join(L) + "\n"
+
+
+def compact_text(r: dict) -> str:
+    if not r["places"]:
+        return "drift: no openspec/ folder\n"
+    c = r["counts"]
+    bad = sum(c[s] for s in DRIFTED)
+    parts = [f"{s}={c[s]}" for s in ORDER if c.get(s)]
+    L = [f"drift: {'FAIL' if r['fails'] else 'ok'} ({r['names']} names; {', '.join(parts) or 'none'})"]
+    if bad or c["unclear"]:
+        shown = 0
+        for g in r["groups"]:
+            for it in sorted((x for x in g["items"] if x["state"] in SHOWN), key=lambda x: ORDER.index(x["state"])):
+                if shown >= 12:
+                    break
+                L.append(f"  [{it['state']}] {g['source']}: {it['written']}")
+                shown += 1
+    if r.get("updated") is not None:
+        L.append(f"  updated_matching={sum(r['updated'].values())}")
+    if r.get("accepted") is not None:
+        L.append(f"  accepted={sum(r['accepted'].values())}")
     return "\n".join(L) + "\n"
 
 
@@ -719,29 +811,146 @@ def touching(con, change_dir: str | Path, ids: list[str]) -> list[str]:
     dirs = places(con, change_dir)
     if not dirs:
         return []
-    r = report(con, dirs)
-    names = spec._Names(con)
+    m = _Map(con)
+    try:
+        names = m.names
 
-    def ancestors(i):
+        def ancestors(i):
+            out = []
+            while i in names.by_id:
+                out.append(i)
+                i = names.by_id[i]["parent_id"]
+            return out
+
+        target_set = set(ids)
+        target_anc = set(target_set)
+        target_paths = set()
+        for t in ids:
+            for anc in ancestors(t):
+                target_anc.add(anc)
+                row = names.by_id.get(anc)
+                if row and row["path"]:
+                    target_paths.add(row["path"])
+
+        def overlaps(cand_ids) -> bool:
+            return any(_near(t, x) or t in ancestors(x) for t in target_set for x in cand_ids)
+
+        def anchor_might_touch(xs: list[dict]) -> bool:
+            for a in xs:
+                if a.get("path") and a["path"] in target_paths:
+                    return True
+                for r in m.repos:
+                    wid = f"{r}:{a['node']}"
+                    if any(_near(t, wid) or wid in target_anc for t in target_set):
+                        return True
+                found = m.find(a)
+                if found and overlaps([found]):
+                    return True
+                r = names.resolve(a["written"])
+                if r.get("ids") and overlaps(r["ids"]):
+                    return True
+                nm = a.get("name") or a["written"].split(".")[-1]
+                for row in names.by_name.get(nm, []):
+                    if row["kind"] == a.get("kind") and overlaps([row["id"]]):
+                        return True
+            return False
+
+        def name_might_touch(written: str) -> bool:
+            r = names.resolve(written)
+            if r.get("ids"):
+                return overlaps(r["ids"])
+            if r.get("ambiguous"):
+                return overlaps(r["ambiguous"])
+            if r.get("parent") and overlaps([r["parent"]]):
+                return True
+            owners = _owners(m, written)
+            if owners and overlaps(owners):
+                return True
+            if r.get("new") and r.get("file") and "/" in written:
+                tail = written.rsplit("/", 1)[-1]
+                if any(p == written or p.endswith("/" + written) or p.endswith("/" + tail) for p in target_paths):
+                    return True
+            return False
+
+        own = DATED.sub("", Path(change_dir).name)   # the planned change's own anchors, from an earlier check
+        all_anchors = {osd: load(con, osd)[0] for osd in dirs}
+        m.claimed = {i for ancs in all_anchors.values() for e in ancs.values() for a in e.get("anchors") or []
+                     for i in [m.find(a)] if i}
         out = []
-        while i in names.by_id:
-            out.append(i)
-            i = names.by_id[i]["parent_id"]
-        return out
-    own = DATED.sub("", Path(change_dir).name)   # the planned change's own anchors, from an earlier check
-    out = []
-    for g in r["groups"]:
-        for it in g["items"]:
-            if it["state"] not in DRIFTED or it.get("anchor_key") == own or g.get("change") == own:
-                continue
-            mine = set(it.get("ids", [])) | set(it.get("was_ids", []))
-            if not any(_near(t, x) or t in ancestors(x) for t in ids for x in mine):
-                continue
-            who = (f"The living spec {g['capability']}/spec.md" if g["kind"] == "spec" else f"The change {g['change']}")
-            what = ("which is gone" if it["state"] == "gone" else
-                    f"which has been renamed to `{it['renamed']['to']}`" if it["state"] == "renamed" else
-                    "which has changed signature since it was written" if it["state"] == "signature" else
-                    f"which has moved to {it['moved']['to_path']} since it was written" if it["state"] == "moved" else
-                    f"which could now be {len(it['ambiguous'])} things")
-            out.append(f"{who} names `{it['written']}`, {what}. `leyline drift` says more.")
-    return list(dict.fromkeys(out))
+        used = set()
+        for osd in dirs:
+            anchors = all_anchors[osd]
+            index = _index(anchors)
+            for f in sorted((osd / "specs").rglob("spec.md")) if (osd / "specs").is_dir() else []:
+                cap = f.parent.relative_to(osd / "specs").as_posix()
+                who = f"The living spec {cap}/spec.md"
+                for w in _code_names(f.read_text(encoding="utf-8", errors="replace")):
+                    hit = _pick(index, w, cap)
+                    if hit:
+                        used |= {(hit[0], a["written"]) for a in hit[1]} | {a["node"] for a in hit[1]}
+                        if hit[0] == own or not anchor_might_touch(hit[1]):
+                            continue
+                        it = judge(m, w, hit[1], hit[0])
+                    else:
+                        if not name_might_touch(w):
+                            continue
+                        it = judge_name(m, w)
+                    if it is None or it["state"] not in DRIFTED:
+                        continue
+                    mine = set(it.get("ids", [])) | set(it.get("was_ids", []))
+                    if not overlaps(mine):
+                        continue
+                    what = ("which is gone" if it["state"] == "gone" else
+                            f"which has been renamed to `{it['renamed']['to']}`" if it["state"] == "renamed" else
+                            "which has changed signature since it was written" if it["state"] == "signature" else
+                            f"which has moved to {it['moved']['to_path']} since it was written" if it["state"] == "moved" else
+                            f"which could now be {len(it['ambiguous'])} things")
+                    out.append(f"{who} names `{it['written']}`, {what}. `leyline drift` says more.")
+            archived = {}
+            arch = osd / "changes" / "archive"
+            for d in sorted(arch.iterdir()) if arch.is_dir() else []:
+                if d.is_dir():
+                    archived[DATED.sub("", d.name)] = d
+            for key in sorted(set(archived) | {k for k in anchors if not k.startswith("specs/")}):
+                if key == own:
+                    continue
+                who = f"The change {key}"
+                mine_a: dict[str, list[dict]] = {}
+                for a in anchors.get(key, {}).get("anchors") or []:
+                    mine_a.setdefault(a["written"], []).append(a)
+                for w, xs in sorted(mine_a.items()):
+                    if (key, w) in used or all(a["node"] in used for a in xs):
+                        continue
+                    if not anchor_might_touch(xs):
+                        continue
+                    it = judge(m, w, xs, key)
+                    if it["state"] not in DRIFTED:
+                        continue
+                    mine = set(it.get("ids", [])) | set(it.get("was_ids", []))
+                    if not overlaps(mine):
+                        continue
+                    what = ("which is gone" if it["state"] == "gone" else
+                            f"which has been renamed to `{it['renamed']['to']}`" if it["state"] == "renamed" else
+                            "which has changed signature since it was written" if it["state"] == "signature" else
+                            f"which has moved to {it['moved']['to_path']} since it was written" if it["state"] == "moved" else
+                            f"which could now be {len(it['ambiguous'])} things")
+                    out.append(f"{who} names `{it['written']}`, {what}. `leyline drift` says more.")
+                if key in archived:
+                    for w in _change_names(archived[key]):
+                        if w in mine_a or not name_might_touch(w):
+                            continue
+                        it = judge_name(m, w)
+                        if it is None or it["state"] not in DRIFTED:
+                            continue
+                        mine = set(it.get("ids", [])) | set(it.get("was_ids", []))
+                        if not overlaps(mine):
+                            continue
+                        what = ("which is gone" if it["state"] == "gone" else
+                                f"which has been renamed to `{it['renamed']['to']}`" if it["state"] == "renamed" else
+                                "which has changed signature since it was written" if it["state"] == "signature" else
+                                f"which has moved to {it['moved']['to_path']} since it was written" if it["state"] == "moved" else
+                                f"which could now be {len(it['ambiguous'])} things")
+                        out.append(f"{who} names `{it['written']}`, {what}. `leyline drift` says more.")
+        return list(dict.fromkeys(out))
+    finally:
+        m.close()

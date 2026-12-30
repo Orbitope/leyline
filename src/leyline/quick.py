@@ -145,8 +145,8 @@ def resolve(con, names: spec._Names, written: list[str], about: str) -> dict:
         if ids:
             named += [{"written": w, "ids": ids, "labels": [spec._label(names, i) for i in ids]}]
             continue
-        if l["new"] and any(n.get("parent") for n in l["new"]):
-            new += [{"written": w, **n} for n in l["new"]]
+        if l["new"] and any(n.get("parent") or n.get("file") for n in l["new"]):
+            new += [{"written": w, **n} for n in l["new"] if n.get("parent") or n.get("file")]
             continue
         found = _find_value(con, names, w.split(".")[-1]) if not l["ambiguous"] else {}
         if found.get("ids"):
@@ -221,8 +221,15 @@ def _old_source(con, cid: str):
 
 
 # -- before ---------------------------------------------------------------------------------------
+def _max_functions(root: str | Path) -> int:
+    sec = verdicts.load_section(root, "quick")
+    val = sec.get("max_functions", GROWN_FUNCTIONS)
+    return val if isinstance(val, int) and not isinstance(val, bool) and val >= 1 else GROWN_FUNCTIONS
+
+
 def start(db: str | Path, about: str, written: Optional[list[str]] = None, results: Optional[list[dict]] = None,
-          path: str | Path = ".", given_id: Optional[str] = None, new_baseline: bool = False) -> dict:
+          path: str | Path = ".", given_id: Optional[str] = None, new_baseline: bool = False,
+          plan_path: Optional[str] = None) -> dict:
     """Look up the named code, assess what it reaches, record the tests, and keep the baseline."""
     from . import loop
     written = list(dict.fromkeys([*(written or []), *names_in(about)]))
@@ -240,15 +247,21 @@ def start(db: str | Path, about: str, written: Optional[list[str]] = None, resul
     try:
         names = spec._Names(con)
         r = resolve(con, names, written, about)
-        if not r["targets"]:
+        if not (r["targets"] or r["new"] or r["values"]):
             return {"error": "none of the names is code on the map: " + ", ".join(f"`{u['written']}`" for u in r["unplaced"])
                              + ". Write each as it is in the code (`Owner.name`, `module.func`, `path/to/file.py: func`);"
                                " `leyline search <word>` finds them.", "unplaced": r["unplaced"]}
         kept = not new_baseline and diff.snapshot_path(con, cid).exists() and diff.moved_on(con, cid)
+        before_label = spec.run_label(cid, "before")
         recorded = None
+        reused = None
         if results is not None and not kept:
             from .loop import _record
-            recorded = _record(con, spec.run_label(cid, "before"), results)
+            recorded = _record(con, before_label, results)
+        elif results is None and not kept:
+            has_before = con.execute("SELECT 1 FROM test_results WHERE run = ? LIMIT 1", (before_label,)).fetchone() is not None
+            if not has_before:
+                reused = diff.reuse_tests(con, before_label, diff._fingerprint(con))
         title = about.strip().split("\n")[0][:120]
         earlier = stored(con, cid) if kept else None   # the same change, started again: names added since stay named
         if earlier:
@@ -256,9 +269,23 @@ def start(db: str | Path, about: str, written: Optional[list[str]] = None, resul
                 have = {json.dumps(x, sort_keys=True) for x in r[key]}
                 r[key] = r[key] + [x for x in earlier.get(key) or [] if json.dumps(x, sort_keys=True) not in have]
             written = list(dict.fromkeys(written + (earlier.get("names") or [])))
-        report = change.propose(con, about, r["targets"], title, source="quick", change_id=cid, keep_baseline=not new_baseline)
-        if "error" in report:
-            return report
+            if not plan_path:
+                plan_path = earlier.get("plan_path")
+        if r["targets"]:
+            report = change.propose(con, about, r["targets"], title, source="quick", change_id=cid, keep_baseline=not new_baseline)
+            if "error" in report:
+                return report
+        else:
+            if not kept:
+                diff.snapshot(con, cid)
+            with con:
+                row = con.execute("SELECT attrs FROM change_proposals WHERE id = ?", (cid,)).fetchone()
+                old_attrs = row[0] if row else "{}"
+                con.execute("INSERT OR REPLACE INTO change_proposals (id, intent, status, attrs) VALUES (?,?,?,?)",
+                            (cid, about, "draft", old_attrs))
+            report = {"marks": [], "must_edit": [], "summary": {"reached": 0, "modules": 0}, "channels": [],
+                      "tests_to_run": [], "untested": [], "risks": [], "by_module": [],
+                      "snapshot": "kept" if kept else "new"}
         named_ids = [i for n in r["named"] for i in n["ids"]]
         links = [{"key": "1", "action": r["action"], "nodes": named_ids + [u for v in r["values"] for u in v["users"]],
                   "new": [{"name": n["name"], "parent": n["parent"], "label": n.get("label") or n["name"]} for n in r["new"]],
@@ -270,16 +297,20 @@ def start(db: str | Path, about: str, written: Optional[list[str]] = None, resul
         if report.get("snapshot") in ("new", "same") or not _src_path(con, cid).is_file():
             _keep_source(con, cid, files)
         roots = store.roots(con)
+        root_dir = str(next(iter(roots.values()))) if roots else str(Path(path).resolve())
+        max_fns = _max_functions(root_dir)
         with con:
             row = con.execute("SELECT attrs FROM change_proposals WHERE id = ?", (cid,)).fetchone()
             attrs = json.loads(row[0] or "{}") if row else {}
             attrs.update({"kind": "quick", "about": about, "names": written, "action": r["action"],
                           "named": r["named"], "values": r["values"], "new": r["new"], "unplaced": r["unplaced"],
                           "must_edit_ids": [m["id"] for m in report["must_edit"]],
-                          "root": str(next(iter(roots.values()))) if roots else str(Path(path).resolve())})
+                          "root": root_dir})
+            if plan_path:
+                attrs["plan_path"] = plan_path
             con.execute("UPDATE change_proposals SET attrs = ? WHERE id = ?", (json.dumps(attrs), cid))
         from . import affected
-        picked = affected.select(con, cid)
+        picked = affected.select(con, cid) if r["targets"] else {"commands": []}
         out = {"change_id": cid, "title": title, "about": about, **r, "reindexed": reindexed,
                "must_edit": report["must_edit"], "reached": report["summary"]["reached"],
                "callers": [spec._label(names, m["id"]) for m in report["marks"] if m["role"] == "direct"],
@@ -293,17 +324,21 @@ def start(db: str | Path, about: str, written: Optional[list[str]] = None, resul
                "commands": [c for c in (picked.get("commands") or []) if c.get("command")] if "error" not in picked else [],
                "baseline": "kept" if kept else report.get("snapshot"), "tests_recorded": recorded,
                "baseline_tests": con.execute("SELECT 1 FROM test_results WHERE run = ? LIMIT 1",
-                                             (spec.run_label(cid, "before"),)).fetchone() is not None}
-        out["grown"] = _grown_before(out)
+                                             (before_label,)).fetchone() is not None}
+        if reused:
+            out["tests_reused"] = reused
+        if plan_path:
+            out["plan_path"] = plan_path
+        out["grown"] = _grown_before(out, max_fns)
         return out
     finally:
         con.close()
 
 
-def _grown_before(b: dict) -> list[str]:
+def _grown_before(b: dict, max_functions: int = GROWN_FUNCTIONS) -> list[str]:
     why = []
     fns = len({i for t in b["targets"] if t.get("id") for i in [t["id"]]}) + len(b["new"])
-    if fns > GROWN_FUNCTIONS:
+    if fns > max_functions:
         why.append(f"it names {fns} pieces of code")
     if b["must_edit"]:
         why.append(f"{spec._n(len(b['must_edit']), 'caller')} must be edited with it")
@@ -336,6 +371,8 @@ def _value_label(v: dict) -> str:
 
 def start_text(b: dict) -> str:
     L = [f"# Quick change: {b['title']}", ""]
+    if b.get("plan_path"):
+        L.append(f"Plan: `{b['plan_path']}`")
     touch = [_names([l for n in b["named"] for l in n["labels"]])] if b["named"] else []
     touch += [_value_label(v) + (f", read by {_names([_label_id(b, u) for u in v['users']], 4)}" if v["users"] else "")
               for v in b["values"]]
@@ -375,11 +412,17 @@ def start_text(b: dict) -> str:
     t = b.get("tests_recorded")
     if t:
         L.append(f"Recorded the tests as they are now: {diff.recorded_text(t)}.")
+    elif b.get("tests_reused"):
+        r = b["tests_reused"]
+        L.append(f"Reused the test baseline from {r['reused_from']} (unchanged code): {diff.recorded_text(r)}.")
     elif b["baseline"] == "kept":
         L.append("The code has changed since this change was first started; `--done` still compares with the code as it was"
                  " then (`--new-baseline` starts over).")
     if b["grown"]:
-        L.append("This is more than a quick change (" + "; ".join(b["grown"]) + "): consider a spec, `leyline plan`.")
+        if b.get("plan_path"):
+            L.append(f"Note: larger than a typical quick change ({'; '.join(b['grown'])}), tracked under plan `{b['plan_path']}`.")
+        else:
+            L.append("This is more than a quick change (" + "; ".join(b["grown"]) + "): consider a spec, `leyline plan`.")
     L += ["", *next_after_start(b)]
     return "\n".join(L) + "\n"
 
@@ -468,11 +511,12 @@ def _value_span(con, v: dict) -> Optional[tuple[int, int]]:
 
 
 def judge(con, cid: str, a: dict, facts: dict, before_run: Optional[str], after_run: Optional[str],
-          old_top: dict) -> dict:
+          old_top: dict, max_functions: int = GROWN_FUNCTIONS) -> dict:
     """The few items a quick change is judged on, each with a verdict, and the lists behind them."""
     names = spec._Names(con)
     named = {i for n in a.get("named") or [] for i in n["ids"]}
-    new_named = {(n.get("parent"), n["name"]) for n in a.get("new") or []}
+    new_named = {(n.get("parent"), n["name"]) for n in a.get("new") or [] if not n.get("file")}
+    new_files = [n["name"].strip().lstrip("./") for n in a.get("new") or [] if n.get("file")]
     c = facts["changed"]
 
     def is_test(x):
@@ -482,6 +526,11 @@ def judge(con, cid: str, a: dict, facts: dict, before_run: Optional[str], after_
         if _inside(x["id"], named):
             return True
         row = names.by_id.get(x["id"])
+        if row is not None and new_files:
+            rp = (row["path"] or "").lstrip("./")
+            if rp and any(rp == nf or rp.endswith("/" + nf) or rp.endswith("/" + nf.rsplit("/", 1)[-1]) or rp == nf.rsplit("/", 1)[-1]
+                          for nf in new_files):
+                return True
         return any(row is not None and row["parent_id"] == p and row["name"] == n for p, n in new_named)
     # The top of a file is judged by its lines (old_top), not as one function.
     top = lambda x: (names.by_id.get(x["id"]) or {"name": ""})["name"] in ("<module>", "<top-level>")
@@ -517,6 +566,9 @@ def judge(con, cid: str, a: dict, facts: dict, before_run: Optional[str], after_
     value_edited, top_outside = [], []
     for path, lines in old_top.items():
         if TEST.search(path):
+            continue
+        if new_files and any(path == nf or path.endswith("/" + nf) for nf in new_files):
+            value_edited.append(path)
             continue
         mine = [ln for ln in lines if any(s <= ln <= e for s, e in spans.get(path, []))]
         if mine:
@@ -614,7 +666,7 @@ def judge(con, cid: str, a: dict, facts: dict, before_run: Optional[str], after_
                  {"key": "ran", "what": "A test ran the change", "verdict": ran[0], "why": ran[1]}]
     edited_fns = len([x for x in product if x["kind"] in ("callable", "test")])
     grown = []
-    if edited_fns > GROWN_FUNCTIONS:
+    if edited_fns > max_functions:
         grown.append(f"{edited_fns} functions edited")
     # A channel whose answer or data the edit changed, or whose request it changed; a read of data alone is not one.
     crossed = [x for x in r["channels_crossed"] if x["hub_touched"] or not x["data"]]
@@ -633,7 +685,7 @@ TEST = re.compile(r"(^|/)(tests?|__tests__|specs?)(/|$)|[._-](test|spec)s?\.[A-Z
 
 
 def done(db: str | Path, cid: str, results: Optional[list[dict]] = None, coverage_file: Optional[str | Path] = None,
-         more: Optional[list[str]] = None) -> dict:
+         more: Optional[list[str]] = None, mutants_file: Optional[str | Path] = None) -> dict:
     """After the change: map again, record the tests, compare with the baseline, and judge it. `more` names code the
     change touched that the start did not name: it is added to the named code, and the baseline stays."""
     from . import loop, pr
@@ -665,6 +717,12 @@ def done(db: str | Path, cid: str, results: Optional[list[dict]] = None, coverag
             imported = measured.import_file(con, coverage_file, run=after_run)
             if "error" in imported:
                 return {"error": f"cannot import the coverage file: {imported['error']}"}
+        mutated = None
+        if mutants_file is not None:
+            from . import mutants as mutants_mod
+            mutated = mutants_mod.read_results(con, cid, mutants_file)
+            if "error" in mutated:
+                return {"error": mutated["error"]}
         recorded = loop._record(con, after_run, results) if results is not None else None
         has = lambda run: con.execute("SELECT 1 FROM test_results WHERE run = ? LIMIT 1", (run,)).fetchone() is not None
         facts = pr.analyse(con, snap, a.get("about") or a["intent"], _old_source(con, cid))
@@ -681,13 +739,40 @@ def done(db: str | Path, cid: str, results: Optional[list[dict]] = None, coverag
         for i, path in rows:
             old_top.setdefault(path, []).extend(ln for ln, text in own.get(i) or [] if text.strip())
         old_top = {p: sorted(set(lines)) for p, lines in old_top.items() if lines}
-        j = judge(con, cid, a, facts, before_run if has(before_run) else None, after_run if has(after_run) else None, old_top)
-        config = verdicts.load_config(Path(a.get("root") or ".") / "openspec" / "changes" / cid)
+        root_dir = a.get("root") or "."
+        max_fns = _max_functions(root_dir)
+        j = judge(con, cid, a, facts, before_run if has(before_run) else None, after_run if has(after_run) else None,
+                  old_top, max_functions=max_fns)
+        config = verdicts.load_config(Path(root_dir) / "openspec" / "changes" / cid)
+        md = None
+        if mutated is not None:
+            from . import mutants as mutants_mod
+            md = mutants_mod.page_data(mutated)
+            mcfg = verdicts.load_mutants_config(root_dir)
+            m_whys = []
+            if mcfg["min_kill_rate"] is not None and md.get("kill_rate") is not None and md["kill_rate"] < mcfg["min_kill_rate"]:
+                m_whys.append(f"mutant kill rate {md['kill_rate']:.1%} is below {mcfg['min_kill_rate']:.1%}")
+            if mcfg["block_zero_kill_functions"] and md.get("zero_kill_functions"):
+                m_whys.append(f"zero-kill mutated functions: {', '.join(md['zero_kill_functions'][:5])}")
+            if m_whys:
+                j["items"].append({"key": "mutants", "what": "Mutation kill gate", "verdict": verdicts.CONTRADICTED,
+                                   "why": "; ".join(m_whys)})
+        from . import hygiene
+        ch = facts["changed"]
+        changed_ids = {x["id"] for k in ("edited", "types") for x in ch[k]}
+        added_ids = {x["id"] for x in ch["added"]}
+        hygiene_items = hygiene.check(con, changed_ids, added_ids)
         blocking = [x for x in j["items"] if x["verdict"] in config["blocking"]]
         out = {"change_id": cid, "title": a.get("title") or a["intent"], "about": a.get("about") or a["intent"],
                "done": not blocking, "blocking": config["blocking"], "config": config["file"], **j,
                "changed": facts["changed"], "size": facts["size"], "reindexed": reindexed, "tests_recorded": recorded,
                "findings": spec.findings(con, cid)["findings"]}
+        if a.get("plan_path"):
+            out["plan_path"] = a["plan_path"]
+        if md is not None:
+            out["mutants"] = md
+        if hygiene_items:
+            out["hygiene"] = hygiene_items
         with con:
             row = con.execute("SELECT attrs FROM change_proposals WHERE id = ?", (cid,)).fetchone()
             attrs = json.loads(row[0] or "{}")
@@ -730,6 +815,8 @@ def verdict_line(v: dict) -> str:
 
 def done_text(v: dict) -> str:
     L = [f"# Quick change: {v['title']}", "", verdict_line(v), ""]
+    if v.get("plan_path"):
+        L += [f"Plan: `{v['plan_path']}`", ""]
     L += [f"- {x['what']}: {x['verdict']}. {x['why'][0].upper() + x['why'][1:]}." for x in v["items"]]
     if v.get("followed"):
         L += ["", "Callers edited to match the named code: " + _names(v["followed"], 6) + "."]
@@ -744,14 +831,23 @@ def done_text(v: dict) -> str:
         L += ["", "Tests that broke: " + _names(v["tests_broke"], 6) + "."]
     elif v["failing_now"] and not v["test_delta"]:
         L += ["", "Failing now: " + _names(v["failing_now"], 6) + "."]
+    if v.get("mutants"):
+        from . import mutants as mutants_mod
+        L += mutants_mod.page_lines(v["mutants"])
+    if v.get("hygiene"):
+        from . import hygiene
+        L += hygiene.summary_lines(v["hygiene"])
     open_ = [f for f in v.get("findings") or [] if f["status"] == "open"]
     if open_:
         L += ["", f"Open review findings: {', '.join(f['id'] for f in open_)} (`leyline spec findings {v['change_id']}`)."]
     if v["grown"]:
-        L += ["", "This has grown past a quick change (" + "; ".join(v["grown"]) + "). Write it as a spec instead:",
-              "  1. Have your agent write openspec/changes/<id>/ with tasks naming this code (the leyline-spec skill says how).",
-              f"  2. `leyline quick --to-spec <id> {v['change_id']}` hands this baseline and test run to the spec.",
-              "  3. `leyline plan <id>`, then `<your test command> | leyline check <id> --tests -`."]
+        if v.get("plan_path"):
+            L += ["", f"Note: larger than a typical quick change ({'; '.join(v['grown'])}), tracked under plan `{v['plan_path']}`."]
+        else:
+            L += ["", "This has grown past a quick change (" + "; ".join(v["grown"]) + "). Write it as a spec instead:",
+                  "  1. Have your agent write openspec/changes/<id>/ with tasks naming this code (the leyline-spec skill says how).",
+                  f"  2. `leyline quick --to-spec <id> {v['change_id']}` hands this baseline and test run to the spec.",
+                  "  3. `leyline plan <id>`, then `<your test command> | leyline check <id> --tests -`."]
     L += ["", *next_after_done(v)]
     return "\n".join(L) + "\n"
 
@@ -783,6 +879,8 @@ def next_after_done(v: dict, for_agent: bool = False) -> list[str]:
         out.append("fix what broke " + _names(v["tests_broke"], 3) + ".")
     if by["scope"]["verdict"] in (verdicts.CONTRADICTED, verdicts.INCONCLUSIVE) and not v["outside"]:
         out.append("make the change (nothing named has changed yet).")
+    if "mutants" in by and by["mutants"]["verdict"] == verdicts.CONTRADICTED:
+        out.append("strengthen tests to meet the [mutants] gate: " + by["mutants"]["why"] + ".")
     again = ("call `quick` again with done=" + repr(cid) + " and the tests' output." if for_agent
              else f"run `<your test command> | leyline quick --done {cid} --tests -` again.")
     if not out:
@@ -832,22 +930,25 @@ def review_facts(con, cid: str, reviewer: Optional[str] = None) -> dict:
     if reviewer:
         spec.record_review(con, cid, reviewer)
     r, t = f["reaches"], f["tests"]
-    return {
+    out = {
         "change_id": cid, "title": a.get("title"), "what_it_says_it_does": a.get("about") or a["intent"],
         "named_code": [l for n in a.get("named") or [] for l in n["labels"]] + [v["name"] for v in a.get("values") or []],
         "changed": f["changed"], "size": f["size"],
         "house_rules_to_read_first": pr._house_rules(Path(a.get("root") or "."), f["changed"]["files"]),
         "learnings_that_apply": learnings.applying(con, cid),
         "learnings_unreadable": learnings.unreadable(con),
-        "logic": {**{k: r[k] for k in ("signature_changed_callers_not_edited", "removed_but_still_called", "channels_crossed",
-                                       "callers_left_alone", "state_shared_with_unchanged_code")},
-                  "other_ends_of_those_channels_not_edited": r["other_ends_not_edited"],
-                  "changed_code_no_test_reaches": t["changed_code_no_test_reaches"],
-                  "ask": "Does the code do what the sentence says, and nothing else? Then, for each list: is the change"
-                         " wrong, or is the map? Read the code before filing."},
-        "performance": {**f["performance"], "ask": "For each changed function on a hot path: does the change add work per"
-                                                   " call? Name the test that would show it."},
-        "how_sure": f["how_sure"],
-        "how_to_file": f"leyline spec finding {cid} --reviewer <logic|performance> --severity <high|medium|low>"
-                       " --claim \"...\" --evidence <node id> --proposal \"...\" (or the spec_finding tool with this id).",
     }
+    if reviewer in (None, "logic"):
+        out["logic"] = {**{k: r[k] for k in ("signature_changed_callers_not_edited", "removed_but_still_called", "channels_crossed",
+                                             "callers_left_alone", "state_shared_with_unchanged_code")},
+                        "other_ends_of_those_channels_not_edited": r["other_ends_not_edited"],
+                        "changed_code_no_test_reaches": t["changed_code_no_test_reaches"],
+                        "ask": "Does the code do what the sentence says, and nothing else? Then, for each list: is the change"
+                               " wrong, or is the map? Read the code before filing."}
+    if reviewer in (None, "performance"):
+        out["performance"] = {**f["performance"], "ask": "For each changed function on a hot path: does the change add work per"
+                                                         " call? Name the test that would show it."}
+    out["how_sure"] = f["how_sure"]
+    out["how_to_file"] = (f"leyline spec finding {cid} --reviewer <logic|performance> --severity <high|medium|low>"
+                          " --claim \"...\" --evidence <node id> --proposal \"...\" (or the spec_finding tool with this id).")
+    return out

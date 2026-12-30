@@ -113,7 +113,10 @@ def _tiny_value(value: str, n: int):
     try:
         return int(value)
     except ValueError:
-        raise ValueError(f"line {n}: cannot read the value {value!r}") from None
+        try:
+            return float(value)
+        except ValueError:
+            raise ValueError(f"line {n}: cannot read the value {value!r}") from None
 
 
 def _unquote(m) -> str:
@@ -137,6 +140,43 @@ def config_path(change_dir: str | Path) -> Optional[Path]:
         if p.name == "openspec":
             return p / CONFIG
     return None
+
+
+def load_section(path_or_root: str | Path, section: str) -> dict:
+    """Read a named table from `openspec/leyline.toml` under/above `path_or_root`. Never raises."""
+    p = Path(path_or_root).resolve()
+    cfg = config_path(p)
+    if cfg is None:
+        if p.name == "openspec":
+            cfg = p / CONFIG
+        elif (p / "openspec" / CONFIG).is_file():
+            cfg = p / "openspec" / CONFIG
+        else:
+            for parent in p.parents:
+                cand = parent / "openspec" / CONFIG
+                if cand.is_file():
+                    cfg = cand
+                    break
+    if cfg is None or not cfg.is_file():
+        return {}
+    try:
+        data = _toml(cfg.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+    sec = data.get(section)
+    return dict(sec) if isinstance(sec, dict) else {}
+
+
+def load_mutants_config(path_or_root: str | Path) -> dict:
+    """Optional `[mutants]` gate settings from `openspec/leyline.toml`."""
+    sec = load_section(path_or_root, "mutants")
+    min_rate = sec.get("min_kill_rate")
+    if isinstance(min_rate, (int, float)) and not isinstance(min_rate, bool):
+        min_rate = float(min_rate)
+    else:
+        min_rate = None
+    block_zero = bool(sec.get("block_zero_kill_functions", False))
+    return {"min_kill_rate": min_rate, "block_zero_kill_functions": block_zero}
 
 
 def load_config(change_dir: str | Path) -> dict:

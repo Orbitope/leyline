@@ -651,7 +651,7 @@ def _measured(con, ids: list[str]) -> dict:
 
 # -- the whole step ---------------------------------------------------------------------------------------
 def review(db: str | Path, path: str | Path = ".", base: Optional[str] = None, about: str = "", github: Optional[str] = None,
-           given_id: Optional[str] = None) -> dict:
+           given_id: Optional[str] = None, mutants_file: Optional[str | Path] = None) -> dict:
     """Map the checkout (again, if it changed) and the commit it branched from, compare them, store the change
     under pr-<id> so reviewers can file findings on it, and write its page."""
     from . import loop
@@ -720,6 +720,12 @@ def review(db: str | Path, path: str | Path = ".", base: Optional[str] = None, a
     snap = base_snapshot(db, root, rid, base_sha, cid)
     con = store.connect(db)
     try:
+        mutated = None
+        if mutants_file is not None:
+            from . import mutants as mutants_mod
+            mutated = mutants_mod.read_results(con, cid, mutants_file)
+            if "error" in mutated:
+                return {"error": mutated["error"]}
         facts = analyse(con, snap, about, _old_source(root, base_sha))
         title = title or _title(about) or _untitled(root)
         marks = facts.pop("marks")
@@ -764,7 +770,16 @@ def review(db: str | Path, path: str | Path = ".", base: Optional[str] = None, a
         rereview.record(con, cid, head_sha, dirty, summary, fp)
         from . import learnings
         out["learnings_not_applied"] = learnings.not_applied(con, cid)
-        out["gate"] = gate(out, gate_config(root))   # judged from this run's facts and the findings as they are now
+        if mutated is not None:
+            from . import mutants as mutants_mod
+            out["mutants"] = mutants_mod.page_data(mutated)
+        from . import hygiene
+        changed_ids = {x["id"] for k in ("edited", "types") for x in ch[k]}
+        added_ids = {x["id"] for x in ch["added"]}
+        hygiene_items = hygiene.check(con, changed_ids, added_ids)
+        if hygiene_items:
+            out["hygiene"] = hygiene_items
+        out["gate"] = gate(out, gate_config(root))   # judged from this run's facts and the findings as they stand now
         page =Path(db).parent / "reviews" / f"{cid}.md"
         page.parent.mkdir(parents=True, exist_ok=True)
         store.write_file(page, text(out))
@@ -888,7 +903,7 @@ def review_facts(con, cid: str, reviewer: Optional[str] = None) -> dict:
         spec.record_review(con, cid, reviewer)
     r, t = f["reaches"], f["tests"]
     from . import learnings, related, rereview
-    return {
+    out = {
         "change_id": cid, "title": a.get("title"), "what_it_says_it_does": about or "(no description: judge it by the code)",
         "since_last_review": rereview.for_facts(rereview.since(con, cid, rereview.summarize(f))),   # a re-review starts here
         "related_changes": related.find(con, spec._Names(con), _touched(f), exclude=cid, since=a.get("base_sha")),
@@ -897,7 +912,9 @@ def review_facts(con, cid: str, reviewer: Optional[str] = None) -> dict:
         "learnings_that_apply": learnings.applying(con, cid),   # past decisions on this code: read these first
         "learnings_unreadable": learnings.unreadable(con),
         "learnings_not_applied": learnings.not_applied(con, cid),   # what the pull request itself says was decided
-        "logic": {
+    }
+    if reviewer in (None, "logic"):
+        out["logic"] = {
             "signature_changed_callers_not_edited": r["signature_changed_callers_not_edited"],
             "removed_but_still_called": r["removed_but_still_called"],
             "channels_crossed": r["channels_crossed"],
@@ -915,14 +932,15 @@ def review_facts(con, cid: str, reviewer: Optional[str] = None) -> dict:
                    " description does not explain. Then, for each list: is the change wrong, or is the map? Read the code"
                    " before filing. Then ask what the change leaves out: error paths, empty inputs, ordering, the second"
                    " caller, the other end of each channel, data written before the change.",
-        },
-        "performance": {**f["performance"],
-                        "ask": "For each changed function on a hot path: does the change add work per call, allocation, I/O,"
-                               " a lock or a process hop? Name the test that would show a regression, or say none exists."},
-        "how_sure": f["how_sure"],
-        "how_to_file": f"leyline spec finding {cid} --reviewer <logic|performance> --severity <high|medium|low>"
-                       " --claim \"...\" --evidence <node id> --proposal \"...\" (or the spec_finding tool with this id).",
-    }
+        }
+    if reviewer in (None, "performance"):
+        out["performance"] = {**f["performance"],
+                              "ask": "For each changed function on a hot path: does the change add work per call, allocation, I/O,"
+                                     " a lock or a process hop? Name the test that would show a regression, or say none exists."}
+    out["how_sure"] = f["how_sure"]
+    out["how_to_file"] = (f"leyline spec finding {cid} --reviewer <logic|performance> --severity <high|medium|low>"
+                          " --claim \"...\" --evidence <node id> --proposal \"...\" (or the spec_finding tool with this id).")
+    return out
 
 
 def _usually(con, cid: str, a: dict, root: Path) -> dict:
@@ -948,6 +966,8 @@ GATE_KINDS = {
     "open-findings": "open findings of any severity",
     "other-ends": "other ends of a channel the edit changed, not edited",
     "untested": "changed code no test reaches",
+    "mutants": "mutation kill-rate threshold or zero-kill mutated functions",
+    "hygiene": "high-severity static hygiene leads",
 }
 DEFAULT_GATE = ("unedited-callers", "still-called", "failing-rules", "open-high-findings")
 _GATE_ALIASES = {"callers": "unedited-callers", "removed": "still-called", "rules": "failing-rules",
@@ -1039,6 +1059,21 @@ def gate(r: dict, config: dict) -> dict:
     if "untested" in on:
         for u in t["changed_code_no_test_reaches"]:
             out.append((f"no test reaches `{u['name']}`", f"add a test that runs `{u['name']}`"))
+    if "mutants" in on and r.get("mutants"):
+        from . import verdicts
+        md = r["mutants"]
+        mcfg = verdicts.load_mutants_config(r.get("root") or ".")
+        if mcfg["min_kill_rate"] is not None and md.get("kill_rate") is not None and md["kill_rate"] < mcfg["min_kill_rate"]:
+            out.append((f"mutant kill rate {md['kill_rate']:.1%} is below {mcfg['min_kill_rate']:.1%}",
+                        "strengthen tests to kill surviving mutants"))
+        if mcfg["block_zero_kill_functions"] and md.get("zero_kill_functions"):
+            z = ", ".join(md["zero_kill_functions"][:5])
+            out.append((f"zero-kill mutated functions: {z}", f"add assertions covering {z}"))
+    if "hygiene" in on:
+        for h in r.get("hygiene") or []:
+            if h.get("severity") == "high":
+                out.append((f"hygiene `{h['kind']}` in `{h['name']}` ({h['path']}:{h['line']}): {h['detail']}",
+                            f"fix `{h['kind']}` in `{h['name']}` ({h['path']}:{h['line']})"))
     return {"blocking": [why for why, _ in out], "passed": not out, "kinds": config["blocking"],
             "config": config["file"], "notes": config["notes"], "next": out[0][1] if out else None,
             "guessed": guessed}
@@ -1240,10 +1275,46 @@ def text(r: dict) -> str:
                   " pull request wrote them: judge each one yourself):", ""]
         L += [f"- `{x['id']}` ({x['why']}, not applied): {x.get('claim') or ''} Reason given: {x.get('reason') or ''}"
               for x in r["learnings_not_applied"]]
+    if r.get("mutants"):
+        from . import mutants as mutants_mod
+        L += mutants_mod.page_lines(r["mutants"])
+    if r.get("hygiene"):
+        from . import hygiene
+        L += hygiene.summary_lines(r["hygiene"])
     found = r.get("findings") or []
     L += ["", "## Review", ""]
     L += spec.review_lines(found, r.get("reviews") or [], full=True) if found or r.get("reviews") else [
         f"Not reviewed yet. `leyline spec facts {r['change_id']} --reviewer logic` (then `performance`) gives a reviewer"
         " its facts; the leyline-adversarial-review skill runs it."]
     L += spec.unreadable_lines(r.get("learnings_unreadable"))
+    return "\n".join(L) + "\n"
+
+
+def compact_text(r: dict) -> str:
+    """Short PR review output for agents."""
+    g = r.get("gate") or {}
+    s = r["size"]
+    L = [f"# Review: {r['title']} ({r['change_id']})",
+         f"Gate: {'PASS' if g.get('passed') else 'BLOCKED'} ({len(g.get('blocking') or [])} blocking). "
+         f"Changed: {s['functions']} fn, {s['types']} type, {s['removed']} removed across {s['files']} file(s)."]
+    for b in (g.get("blocking") or [])[:8]:
+        L.append(f"- BLOCK: {b}")
+    reach = r.get("reaches") or {}
+    if reach.get("signature_changed_callers_not_edited"):
+        L.append("Unedited callers: " + _names([m["name"] for m in reach["signature_changed_callers_not_edited"]], 6))
+    if reach.get("removed_but_still_called"):
+        L.append("Removed still called: " + _names([x["removed"] for x in reach["removed_but_still_called"]], 6))
+    if r.get("mutants"):
+        md = r["mutants"]
+        if md.get("effective"):
+            L.append(f"Mutants: {md['killed']}/{md['effective']} killed ({md['kill_rate']:.0%}), {len(md['survived'])} survived.")
+    if r.get("hygiene"):
+        L.append(f"Hygiene leads ({len(r['hygiene'])}): " + "; ".join(
+            f"{h['kind']} at {h['path']}:{h['line']}" for h in r["hygiene"][:6]))
+    if r.get("page"):
+        L.append(f"written to {r['page']}")
+    if not g.get("passed") and g.get("next"):
+        L.append(f"Next: {g['next']}.")
+    else:
+        L.append(f"Next: `leyline spec facts {r['change_id']} --reviewer logic` (then `performance`).")
     return "\n".join(L) + "\n"

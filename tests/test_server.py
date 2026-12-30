@@ -137,8 +137,9 @@ def test_the_loop_over_mcp(repo):
 
         # Two reviews; the logic reviewer files a high finding, which blocks until the person decides it.
         facts = await a.call("spec_review_facts", change="loud-engine", reviewer="logic")
-        assert "logic" in facts and "performance" in facts and "spec_finding" in facts["how_to_file"]
-        await a.call("spec_review_facts", change=str(ch), reviewer="performance")
+        assert "logic" in facts and "performance" not in facts and "spec_finding" in facts["how_to_file"]
+        pfacts = await a.call("spec_review_facts", change=str(ch), reviewer="performance")
+        assert "performance" in pfacts and "logic" not in pfacts
         child = engine + ".child"
         f1 = await a.call("spec_finding", change="loud-engine", reviewer="logic", severity="high",
                           claim="Engine.child copies the name, so a child of a loud engine is loud too.",
@@ -594,11 +595,59 @@ def test_the_mutants_tool_writes_a_plan(repo):
         await a.call("map", paths=["."])
         await a.call("plan", change="loud-engine", test_output=before)
         implement(repo, ch)
-        assert "spec change" in await a.fail("mutants", change="pr-12")
+        err = await a.fail("mutants", change="pr-12")
+        assert err and "spec change" not in err
         r = await a.call("mutants", change="loud-engine")
         assert r["count"] >= 1 and Path(r["dir"], "run.py").is_file() and Path(r["dir"], "plan.json").is_file()
         assert any(m["function"] == "shout" for m in r["mutants"]) and "run.py" in r["next"][0]
     serve(repo, script)
+
+
+def test_new_mcp_tools_and_flags(repo, tmp_path):
+    """audit_packet, include_page=False, extra_nodes, names, drift update, map add, LEYLINE_WORKSPACES, quick mutants."""
+    import subprocess as sp
+    sp.run(["git", "init", "-q"], cwd=repo, check=True)
+    sibling = tmp_path / "sibling_repo"
+    sibling.mkdir()
+    (sibling / "helper.py").write_text("def extra_helper(x):\n    return x + 1\n")
+    ch = change_folder(repo)
+    before = run_tests(repo)
+
+    async def script(a: Agent, tools, init):
+        await a.call("map", paths=["."])
+        added = await a.call("map", paths=[str(sibling)], add=True)
+        assert "sibling_repo" in added["repos"] and "repo" in added["repos"]
+
+        p = await a.call("plan", change="loud-engine", test_output=before, include_page=False)
+        assert "page" not in p and p["status"]["blocking"] == []
+
+        imp = await a.call("impact", node_id="Engine.start", extra_nodes=["Engine.child"])
+        assert imp["reached_by"] >= 1 and len(imp["ids"]) == 2
+
+        aff = await a.call("affected_tests", names=["Engine.start"])
+        assert "tests" in aff and "commands" in aff
+
+        pkt = await a.call("audit_packet", target="loud-engine", budget_tokens=3000, reviewer="logic")
+        assert "text" in pkt and pkt["tokens"] <= 3200
+        assert "No such" not in pkt["text"]
+
+        # Reject accept + update together; allow update alone.
+        assert "together" in await a.fail("drift", accept=True, update=True)
+        d = await a.call("drift", update=True)
+        assert "updated" in d
+
+        # Quick change + mutants targeting quick-<slug>
+        q = await a.call("quick", what="loud start", names=["Engine.start"], test_output=before)
+        core = repo / "py/src/pkg/core.py"
+        core.write_text(core.read_text().replace("        return self.name\n", "        return self.name.upper()\n", 1))
+        qm = await a.call("mutants", change=q["change_id"], only=["start"])
+        assert "error" not in qm and Path(qm["dir"], "plan.json").is_file()
+
+        implement(repo, ch)
+        c = await a.call("check", change="loud-engine", test_output=run_tests(repo), include_page=False)
+        assert "page" not in c and "done_as_agreed" in c
+
+    serve(repo, script, env={"LEYLINE_WORKSPACES": str(sibling)})
 
 
 def test_every_tool_was_called():

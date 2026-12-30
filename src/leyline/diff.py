@@ -581,13 +581,46 @@ def record_tests(con, run: str, results: list[dict]) -> dict:
     results = props.annotate([dict(r) for r in results])
     now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
     rows = [(run, r["name"], names.node(r["name"]), r["status"], r.get("message"), now) for r in results]
+    fp = _fingerprint(con)
     with con:
         con.execute("DELETE FROM test_results WHERE run = ?", (run,))
         con.executemany("INSERT OR REPLACE INTO test_results VALUES (?,?,?,?,?,?)", rows)
+        con.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", ("tested:" + run, fp))
     counts = defaultdict(int)
     for r in results:
         counts[r["status"]] += 1
     return {"run": run, **counts, "matched_to_test_nodes": sum(1 for r in rows if r[2])}
+
+
+def reuse_tests(con, target_run: str, fp: str) -> Optional[dict]:
+    """Copy the newest recorded test run whose code fingerprint matches `fp` into `target_run`.
+    Returns summary counts and `reused_from`, or None when no matching run exists."""
+    candidates = []
+    for row in con.execute("SELECT key FROM meta WHERE key LIKE 'tested:%' AND value = ?", (fp,)):
+        src = row[0][len("tested:"):]
+        if src == target_run:
+            continue
+        stat = con.execute("SELECT COUNT(*), MAX(recorded) FROM test_results WHERE run = ?", (src,)).fetchone()
+        if stat and stat[0]:
+            candidates.append((stat[1] or "", stat[0], src))
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    src = candidates[0][2]
+    src_rows = con.execute(
+        "SELECT name, test_id, status, message, recorded FROM test_results WHERE run = ?", (src,)
+    ).fetchall()
+    copied = [(target_run, r[0], r[1], r[2], r[3], r[4]) for r in src_rows]
+    with con:
+        con.execute("DELETE FROM test_results WHERE run = ?", (target_run,))
+        con.executemany("INSERT OR REPLACE INTO test_results VALUES (?,?,?,?,?,?)", copied)
+        con.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", ("tested:" + target_run, fp))
+    counts = {"pass": 0, "fail": 0, "skip": 0}
+    for r in src_rows:
+        if r[2] in counts:
+            counts[r[2]] += 1
+    return {"reused_from": src, **counts, "total": len(src_rows),
+            "on_map": sum(1 for r in src_rows if r[1])}
 
 
 # Each is matched against a line with its trailing spaces cut (parse_test_output does): a lazy name followed by `\s*$`
@@ -652,19 +685,72 @@ def _outside_brackets(text: str, sep: str) -> int:
 
 
 # What parse_test_output reads, as the help, the tools and the next steps say it.
-READS = ('TAP (vitest --reporter=tap, node --test), pytest -rA, go test -v, jest --verbose,'
+READS = ('TAP (vitest --reporter=tap, node --test), pytest -rA, JUnit XML (--junitxml), go test -v, jest --verbose,'
          ' dotnet test --logger "console;verbosity=detailed", or one PASS or FAIL line per test')
+
+
+def _parse_junit_xml(text: str) -> Optional[list[dict]]:
+    """Parse JUnit XML (<testsuites> or <testsuite>) into [{name, status, message}].
+    Returns None when `text` is not valid JUnit XML so other parsers can run."""
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(text.lstrip("\ufeff").strip())
+    except (ET.ParseError, ValueError):
+        return None
+    strip_ns = lambda tag: tag.rsplit("}", 1)[-1] if "}" in tag else tag
+    root_tag = strip_ns(root.tag)
+    if root_tag == "testsuites":
+        cases = [el for el in root.iter() if strip_ns(el.tag) == "testcase"]
+    elif root_tag == "testsuite":
+        cases = [el for el in root.iter() if strip_ns(el.tag) == "testcase"]
+    else:
+        return None
+    out: dict[str, dict] = {}
+    for tc in cases:
+        tc_name = (tc.get("name") or "").strip()
+        file_attr = (tc.get("file") or "").strip()
+        classname = (tc.get("classname") or "").strip()
+        if file_attr and "::" not in tc_name:
+            name = f"{file_attr}::{tc_name}"
+        elif classname and "::" not in tc_name:
+            name = f"{classname}::{tc_name}"
+        else:
+            name = tc_name
+        if not name:
+            continue
+        status, message = "pass", None
+        for child in tc:
+            ctag = strip_ns(child.tag)
+            if ctag in ("failure", "error"):
+                status = "fail"
+                msg = (child.get("message") or "").strip()
+                if not msg and child.text:
+                    msg = next((ln.strip() for ln in child.text.splitlines() if ln.strip()), "")
+                message = msg or None
+                break
+            if ctag == "skipped":
+                status = "skip"
+        if name in out and out[name]["status"] == "fail":
+            continue
+        out[name] = {"name": name, "status": status, "message": message}
+    from . import props
+    return props.annotate(list(out.values()), text)
 
 
 def parse_test_output(text: str) -> list[dict]:
     """Read test results from runner output. Understood: TAP 13 and 14 as vitest, node:test and tap print it, where
     nested subtests (indented, or opened with `{`) give names like `file > suite > test` and a suite is not a test of
-    its own; pytest -rA summaries (`PASSED path::test[param]`), kept whole so each parameter is one result; go test
+    its own; pytest -rA summaries (`PASSED path::test[param]`), kept whole so each parameter is one result; JUnit XML
+    (`--junitxml`); go test
     (`--- PASS: TestX/sub`, read as `TestX > sub`; only -v prints the tests that pass); jest's default reporter (` PASS  file`,
     the `✓`/`✕` tree that --verbose adds, and a `●` section per failure), named `file > describe > test`; dotnet test's
     detailed console logger (`Passed Ns.Class.Method [3 ms]`); and any
     runner that prints one `PASS name` or `FAIL name: message` line per test. Other formats: pass results to
     record_tests directly."""
+    if text.lstrip("\ufeff").lstrip().startswith("<"):
+        xml_results = _parse_junit_xml(text)
+        if xml_results is not None:
+            return xml_results
     out: dict[str, dict] = {}
     stack: list[dict] = []        # open suites: {indent, name, kind: header|brace, status, children, failed}
     last: Optional[dict] = None   # the result a YAML block that follows belongs to

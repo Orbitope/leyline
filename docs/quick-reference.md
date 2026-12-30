@@ -23,13 +23,13 @@ adds Go, Rust, Java, Kotlin, Swift, C, C++, Ruby, PHP, Scala, Lua, Bash and GDSc
 
 | Step | Command | You read |
 | --- | --- | --- |
-| Map the code | `leyline map [repo ...]` | A ten-line summary and `.leyline/map.html` |
-| Plan a change | `<tests> \| leyline plan <id> --tests -` | `openspec/changes/<id>/leyline.md`: what will be written, what it affects, how you'll know it's done |
-| Check it | `<tests> \| leyline check <id> --tests -` | The verdict, added to the same page. Exits 0 only when done as agreed |
+| Map the code | `leyline map [repo ...]` (`--add` to grow a workspace) | A ten-line summary and `.leyline/map.html` |
+| Plan a change | `<tests> \| leyline plan <id> --tests -` (`--compact`, `--page`) | `openspec/changes/<id>/leyline.md`: what will be written, what it affects, how you'll know it's done |
+| Check it | `<tests> \| leyline check <id> --tests -` (`--compact`, `--page`) | The verdict, added to the same page. Exits 0 only when done as agreed |
 
-`<tests>` is your test run, printing one pass or fail line per test: `pytest -rA`, vitest or
+`<tests>` is your test run, printing one pass or fail line per test: `pytest -rA`, JUnit XML (`--junitxml`), vitest or
 `node --test` (TAP), `go test -v`, `jest --verbose`, `dotnet test --logger "console;verbosity=detailed"`, or
-similar. `<id>` is an OpenSpec change folder, `openspec/changes/<id>/`.
+similar. Unchanged baseline runs are reused automatically across `plan` and `quick`. `<id>` is an OpenSpec change folder, `openspec/changes/<id>/`.
 
 ## By job
 
@@ -50,20 +50,21 @@ similar. `<id>` is an OpenSpec change folder, `openspec/changes/<id>/`.
 
 | Job | Ask, for example | Skill | Command | MCP tool |
 | --- | --- | --- | --- | --- |
-| Assess a change's impact | "What would changing the validator's output affect?" | `leyline-change-impact` | `impact <name>` | `propose_change`, `impact` |
+| Assess a change's impact | "What would changing the validator's output affect?" | `leyline-change-impact` | `impact <name> [more ...]` | `propose_change`, `impact` (`extra_nodes`) |
 | Design it as a spec | "Plan adding an export button, with tests" | `leyline-spec` | `plan <id>` | `plan` |
-| Make a small change | "Make the retry count 3" | `leyline-quick-change` | `quick "<what>" --about NAME`, then `quick --done quick-<slug>` | `quick` |
+| Make a small change | "Make the retry count 3" | `leyline-quick-change` | `quick "<what>" --about NAME [--plan FILE]`, then `quick --done quick-<slug> [--mutants FILE]` | `quick` |
 | Move a quick change up to a spec | (when the page says it has grown) | | `quick --to-spec <id> quick-<slug>` | none: the command only |
-| Pick the tests to run | | | `affected-tests <id>` | `affected_tests` |
+| Pick the tests to run | | | `affected-tests <id>` or `affected-tests --about <names>` | `affected_tests` (`names`) |
 
 ### Review
 
 | Job | Ask, for example | Skill | Command | MCP tool |
 | --- | --- | --- | --- | --- |
-| Review a plan before code | "Stress-test the plan for loud-engine" | `leyline-adversarial-review` | `spec facts <id> --reviewer logic` | `spec_review_facts` |
-| Review a PR (no spec) | "Review pull request 123" | `leyline-pr-review` | `pr main --about "<description>"` or `pr --github 123` | `review_pr` |
+| Review a plan before code | "Stress-test the plan for loud-engine" | `leyline-adversarial-review` | `spec facts <id> --reviewer logic [--format md]` | `spec_review_facts` |
+| One budgeted review packet | "Give me the leads and source bodies for pr-123" | `leyline-adversarial-review` | `audit [target] [--reviewer logic] [--tokens 4000]` | `audit_packet` |
+| Review a PR (no spec) | "Review pull request 123" | `leyline-pr-review` | `pr main --about "<description>" [--mutants FILE] [--compact]` or `pr --github 123` (`HEAD` for dirty working tree) | `review_pr` |
 | Re-review after new commits | "Review it again" | `leyline-pr-review` | `pr` again, with the same `--id` or `--github` | `review_pr` |
-| Gate a merge in CI | | | `pr <base> --gate` (exits 1 while something blocks; set the kinds under `[pr] blocking` in `openspec/leyline.toml`) | `review_pr` (`gate_passed`, `blocking`) |
+| Gate a merge in CI | | | `pr <base> --gate` (exits 1 while something blocks; set `[pr] blocking` in `openspec/leyline.toml`, incl. opt-in `hygiene`/`mutants`) | `review_pr` (`gate_passed`, `blocking`) |
 | File a finding | (reviewers do this) | | `spec finding <id> --reviewer logic --severity high --claim "..." --evidence <node> --proposal "..."` | `spec_finding` |
 | List findings | | | `spec findings <id>` | `spec_findings` |
 | Decide a finding | "Reject f-7fdda7: it's on purpose" | | `spec resolve <finding> accepted\|rejected\|deferred "why"` | `spec_resolve` |
@@ -74,8 +75,9 @@ Only you resolve a finding. A rejection with a reason becomes a learning.
 
 | Job | Command | MCP tool |
 | --- | --- | --- |
-| Was the spec done as agreed? | `check <id> --tests FILE [--coverage .coverage]` | `check` |
-| Was the quick change done? | `quick --done quick-<slug> --tests FILE` | `quick` |
+| Was the spec done as agreed? | `check <id> --tests FILE [--coverage .coverage] [--mutants FILE]` | `check` |
+| Plan mutation checks | `mutants [id\|quick-<slug>\|pr-<id>] [--only ...] [--files ...] [--since REF]` | `mutants` |
+| Was the quick change done? | `quick --done quick-<slug> --tests FILE [--mutants FILE]` | `quick` |
 | Restart from the code as it is now | `plan <id> --new-baseline` | `plan` |
 
 ### Over time
@@ -84,7 +86,7 @@ Only you resolve a finding. A rejection with a reason becomes a learning.
 | --- | --- | --- |
 | Past review decisions | `learnings`, `learnings retire <id> "why"` | `learnings` |
 | Re-confirm a decision after its code changed | `learnings confirm <id>` | `learnings` (`confirm`) |
-| Specs that no longer match the code | `drift [path]` | `drift` |
+| Specs that no longer match the code | `drift [path]` (`--update`, `--no-refresh`, `--compact`, `--accept`) | `drift` |
 | Architecture rules (runs in CI) | `rules`, `rules --confirm <id>` | `add_rule`, `check_rules` |
 | Import measured coverage | `coverage <file>` | `coverage` |
 

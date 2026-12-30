@@ -41,7 +41,10 @@ COMPARE = {ast.Eq: ("==", "!="), ast.NotEq: ("!=", "=="), ast.Lt: ("<", ">="), a
            ast.Gt: (">", "<="), ast.GtE: (">=", "<"), ast.Is: ("is", "is not"), ast.IsNot: ("is not", "is"),
            ast.In: ("in", "not in"), ast.NotIn: ("not in", "in")}
 ARITHMETIC = {ast.Add: (r"\+", "-", "+"), ast.Sub: (r"-", "+", "-"), ast.Mult: (r"(?<!\*)\*(?!\*)", "/", "*"),
-              ast.Div: (r"(?<!/)/(?!/)", "*", "/")}
+              ast.Div: (r"(?<!/)/(?!/)", "*", "/"), ast.LShift: (r"<<", ">>", "<<"), ast.RShift: (r">>", "<<", ">>"),
+              ast.BitAnd: (r"&", "|", "&"), ast.BitOr: (r"\|", "&", "|")}
+AUG_ASSIGN = {ast.Add: (r"\+=", "-=", "+="), ast.Sub: (r"-=", "+=", "-="),
+              ast.Mult: (r"\*=", "/=", "*="), ast.Div: (r"/=", "*=", "/=")}
 
 
 # -- the lines the change edited --------------------------------------------------------------------------------
@@ -91,6 +94,75 @@ def _edited_lines(con, cid: str) -> tuple[dict, Optional[str]]:
     return out, None
 
 
+def _all_lines_for(con, ids: list[str]) -> dict[str, list[int]]:
+    """All non-empty code lines inside the given callable nodes."""
+    roots = store.roots(con)
+    out: dict[str, list[int]] = {}
+    if not ids:
+        return out
+    marks = ",".join("?" * len(ids))
+    for r in con.execute(
+        f"SELECT id, repo_id, path, span_start, span_end FROM nodes WHERE id IN ({marks}) AND span_start IS NOT NULL",
+        sorted(ids),
+    ):
+        root = roots.get(r["repo_id"])
+        full = Path(root) / r["path"] if root and r["path"] else None
+        if full is None or not full.is_file() or not store.inside(full, root):
+            continue
+        lines = full.read_bytes().decode("utf-8", errors="replace").split("\n")
+        start, end = r["span_start"], min(len(lines), r["span_end"] or r["span_start"])
+        code = [ln for ln in range(start, end + 1) if diff._code_line(lines[ln - 1])]
+        if code:
+            out[r["id"]] = code
+    return out
+
+
+def _since_lines(con, since_ref: str) -> tuple[dict[str, list[int]], Optional[str]]:
+    """Changed line numbers since a git ref, mapped to product callable nodes."""
+    roots = store.roots(con)
+    out: dict[str, list[int]] = defaultdict(list)
+    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+    any_repo = False
+    for repo, root in roots.items():
+        run = subprocess.run(["git", "-C", str(root), "diff", "-U0", "--no-color", since_ref, "--", "*.py"],
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if run.returncode != 0:
+            return {}, f"git diff {since_ref} failed in {root}: {run.stderr.strip()}"
+        any_repo = True
+        cur_file = None
+        added_lines: dict[str, set[int]] = defaultdict(set)
+        for line in run.stdout.splitlines():
+            if line.startswith("+++ b/"):
+                cur_file = line[6:]
+            elif line.startswith("+++ /dev/null"):
+                cur_file = None
+            elif cur_file and line.startswith("@@ "):
+                m = hunk_re.match(line)
+                if m:
+                    start = int(m.group(1))
+                    count = int(m.group(2)) if m.group(2) is not None else 1
+                    for ln in range(start, start + max(count, 0)):
+                        added_lines[cur_file].add(ln)
+        for rel, lns in added_lines.items():
+            if not lns:
+                continue
+            rows = con.execute(
+                "SELECT id, span_start, span_end FROM nodes WHERE layer = 'fact' AND repo_id = ? AND path = ?"
+                " AND kind = 'callable' AND span_start IS NOT NULL",
+                (repo, rel),
+            ).fetchall()
+            prod = affected.product_code(con, {r["id"] for r in rows})
+            for r in rows:
+                if r["id"] not in prod:
+                    continue
+                hits = sorted(ln for ln in lns if r["span_start"] <= ln <= (r["span_end"] or r["span_start"]))
+                if hits:
+                    out[r["id"]].extend(hits)
+    if not any_repo:
+        return {}, "no mapped repository found for --since"
+    return {k: sorted(set(v)) for k, v in out.items()}, None
+
+
 # -- the breaks ---------------------------------------------------------------------------------------------------
 def _char(line: str, byte_col: int) -> int:
     """A column ast gives in UTF-8 bytes, as a position in the string."""
@@ -103,10 +175,10 @@ def _lines_of(text: str) -> list[str]:
 
 
 def _sites(text: str, lines: list[str], wanted: set) -> list[dict]:
-    """The places on the lines `wanted` where a comparison, a boolean operator, a negation, a returned value, an integer
-    or an arithmetic operator can be broken: [{"line", "c0", "c1", "new", "operator"}], placed by character on the
-    operator itself. The inside of an f-string is skipped (before Python 3.12 its positions are not true), and a break
-    that leaves a file that does not parse is dropped."""
+    """The places on the lines `wanted` where a comparison, a boolean operator, a negation, a returned value, an integer,
+    an arithmetic/bitwise/augmented assignment operator, a unary minus, or a bare `if` condition can be broken:
+    [{"line", "c0", "c1", "new", "operator"}], placed by character on the operator itself. The inside of an f-string is
+    skipped (before Python 3.12 its positions are not true), and a break that leaves a file that does not parse is dropped."""
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
@@ -155,6 +227,20 @@ def _sites(text: str, lines: list[str], wanted: set) -> list[dict]:
             m = re.match(r"not(?!\w)\s*", lines[line - 1][c0:])
             if m:
                 add(line, c0, c0 + m.end(), "", "not removed")
+        elif isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub) and n.lineno == n.end_lineno:
+            if not (isinstance(n.operand, ast.Constant) and type(n.operand.value) is int):
+                line, c0 = at(n, "start")
+                m = re.match(r"-\s*", lines[line - 1][c0:])
+                if m:
+                    add(line, c0, c0 + m.end(), "", "unary - removed")
+        elif isinstance(n, ast.If) and not isinstance(n.test, (ast.Compare, ast.BoolOp)) and not (
+            isinstance(n.test, ast.UnaryOp) and isinstance(n.test.op, ast.Not)
+        ):
+            t = n.test
+            if t.lineno == t.end_lineno:
+                (line, c0), (_, c1) = at(t, "start"), at(t, "end")
+                expr = lines[line - 1][c0:c1]
+                add(line, c0, c1, f"not ({expr})", "if condition negated")
         elif isinstance(n, ast.Return) and n.value is not None:
             v = n.value
             if v.lineno == v.end_lineno and not (isinstance(v, ast.Constant) and v.value is None):
@@ -164,6 +250,11 @@ def _sites(text: str, lines: list[str], wanted: set) -> list[dict]:
             (line, c0), (_, c1) = at(n, "start"), at(n, "end")
             if lines[line - 1][c0:c1] == str(n.value):
                 add(line, c0, c1, str(n.value + 1), f"{n.value} to {n.value + 1}")
+        elif isinstance(n, ast.AugAssign) and type(n.op) in AUG_ASSIGN:
+            pattern, new, old = AUG_ASSIGN[type(n.op)]
+            hit = between(n.target, n.value, pattern)
+            if hit:
+                add(hit[0], hit[1], hit[2], new, f"{old} to {new}")
         elif isinstance(n, ast.BinOp) and type(n.op) in ARITHMETIC:
             pattern, new, old = ARITHMETIC[type(n.op)]
             hit = between(n.left, n.right, pattern)
@@ -240,26 +331,82 @@ def plan_dir(con, change_id: str) -> Path:
     return diff.store_path(con).parent / "mutants" / change_id
 
 
-def plan(con, change_dir, limit: int = MAX_MUTANTS) -> dict:
-    """Write the mutation plan of a spec change (see the module's docstring) and describe it."""
-    parsed = spec.parse(change_dir)
-    if "error" in parsed:
-        return parsed
-    cid = "spec-" + parsed["id"]
-    lines_of, why = _edited_lines(con, cid)
+def _resolve_target(con, change_ref: str | Path) -> tuple[str, str, str, list[dict]]:
+    """Return (kind, cid, storage_name, scenarios) for a spec dir/id, quick-<slug>, or pr-<id>."""
+    s = str(change_ref).strip()
+    if s.startswith("quick-"):
+        return "quick", s, s, []
+    if s.startswith("pr-"):
+        return "pr", s, s, []
+    parsed = spec.parse(change_ref)
+    if "error" not in parsed:
+        return "spec", "spec-" + parsed["id"], parsed["id"], parsed["scenarios"]
+    return "error", parsed["error"], "", []
+
+
+def plan(con, change_dir: str | Path, limit: int = MAX_MUTANTS, only: Optional[list[str]] = None,
+         files: Optional[list[str]] = None, since: Optional[str] = None, all_lines: bool = False) -> dict:
+    """Write the mutation plan of a spec, quick, or PR change (see module docstring) and describe it."""
+    kind, cid, store_name, scenarios = _resolve_target(con, change_dir)
+    if kind == "error":
+        if only or files or since:
+            s = str(change_dir).strip() or "custom"
+            kind, cid, store_name, scenarios = "custom", s, re.sub(r"[^A-Za-z0-9._-]+", "-", s).strip("-") or "custom", []
+        else:
+            return {"error": cid}
+    if since:
+        lines_of, why = _since_lines(con, since)
+    elif all_lines and (only or files):
+        cand_rows = con.execute(
+            "SELECT id, name, path FROM nodes WHERE layer = 'fact' AND kind = 'callable' AND span_start IS NOT NULL"
+        ).fetchall()
+        cand_ids = [r["id"] for r in cand_rows]
+        if files:
+            want_f = {f.strip().lstrip("./") for f in files}
+            cand_ids = [r["id"] for r in cand_rows if r["path"] and (
+                r["path"] in want_f or any(r["path"].endswith("/" + w) or r["path"] == w for w in want_f)
+            )]
+        if only:
+            want_o = set(only)
+            by_id = {r["id"]: r for r in cand_rows}
+            cand_ids = [i for i in cand_ids if i in want_o or by_id[i]["name"] in want_o
+                        or any(i.endswith("." + w) or i.endswith(":" + w) for w in want_o)]
+        lines_of = _all_lines_for(con, sorted(affected.product_code(con, set(cand_ids))))
+        why = None if lines_of else "no Python functions matched the requested filters"
+    else:
+        lines_of, why = _edited_lines(con, cid)
+        if not why and all_lines and lines_of:
+            lines_of = _all_lines_for(con, sorted(lines_of))
     if why:
         return {"error": why}
+    if only or files:
+        meta_rows = {r["id"]: r for r in con.execute(
+            "SELECT id, name, path FROM nodes WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(lines_of)),)
+        )}
+        filtered = {}
+        want_f = {f.strip().lstrip("./") for f in (files or ())}
+        want_o = set(only or ())
+        for i, lns in lines_of.items():
+            r = meta_rows.get(i)
+            if not r:
+                continue
+            if want_f and not (r["path"] and (r["path"] in want_f or any(r["path"].endswith("/" + w) for w in want_f))):
+                continue
+            if want_o and not (i in want_o or r["name"] in want_o or any(i.endswith("." + w) or i.endswith(":" + w) for w in want_o)):
+                continue
+            filtered[i] = lns
+        lines_of = filtered
     roots = store.roots(con)
     rows = {r[0]: r for r in con.execute(
         "SELECT id, name, repo_id, path FROM nodes WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(lines_of)),))}
     scenario_tests = set()
     by_name = spec._tests(con)
-    for s in parsed["scenarios"]:
+    for s in scenarios:
         if spec._norm(s["name"]) in by_name:
             scenario_tests.add(by_name[spec._norm(s["name"])])
     per_function: dict = defaultdict(list)
     no_mutants: list[dict] = []
-    files: dict = {}
+    files_meta: dict = {}
     texts: dict = {}
     by_file = defaultdict(list)
     for i, r in rows.items():
@@ -284,22 +431,22 @@ def plan(con, change_dir, limit: int = MAX_MUTANTS) -> dict:
         wanted = {ln for i in ids for ln in lines_of[i]}
         sites = _sites(text, lines, wanted)
         owner = {ln: i for i in ids for ln in lines_of[i]}
-        files[path] = {"repo": repo, "root": str(root), "sha1": hashlib.sha1(data).hexdigest()}
+        files_meta[path] = {"repo": repo, "root": str(root), "sha1": hashlib.sha1(data).hexdigest()}
         texts[path] = lines
         for s in sites:
             f = owner[s["line"]]
             per_function[f].append({**s, "file": path, "repo": repo, "function": f, "function_name": rows[f]["name"]})
         for i in ids:
             if i not in per_function:
-                no_mutants.append({"file": path, "function": rows[i]["name"], "why": "no comparison, boolean operator, negation, returned value, integer or arithmetic on the lines it edited"})
+                no_mutants.append({"file": path, "function": rows[i]["name"], "why": "no mutation operator on the lines it edited"})
     picked, left_without = _choose(dict(per_function), limit)
     prefix = {}
     cache: dict = {}
-    mutants, out_dir = [], plan_dir(con, parsed["id"])
+    mutants, out_dir = [], plan_dir(con, store_name)
     for old in out_dir.glob("m-*.patch") if out_dir.is_dir() else []:
         old.unlink()
     for m in picked:
-        info = files[m["file"]]
+        info = files_meta[m["file"]]
         if info["root"] not in prefix:
             run = subprocess.run(["git", "-C", info["root"], "rev-parse", "--show-prefix"], capture_output=True, text=True,
                                  stdin=subprocess.DEVNULL)
@@ -317,20 +464,29 @@ def plan(con, change_dir, limit: int = MAX_MUTANTS) -> dict:
                         "function_name": m["function_name"], "patch": name, "stage1": first, "stage2": rest,
                         "stage2_total": more, "tests_no_runner": other})
     plan_id = hashlib.sha1(json.dumps([[m["id"], m["file"], m["line"], m["operator"], m["after"]] for m in mutants]
-                                      + [[p, f["sha1"]] for p, f in sorted(files.items())]).encode()).hexdigest()[:12]
-    doc = {"version": 1, "change": parsed["id"], "plan": plan_id, "files": files, "mutants": mutants,
+                                      + [[p, f["sha1"]] for p, f in sorted(files_meta.items())]).encode()).hexdigest()[:12]
+    doc = {"version": 1, "change": store_name, "kind": kind, "plan": plan_id, "files": files_meta, "mutants": mutants,
            "prefix": prefix, "no_mutants": no_mutants, "left_without": left_without, "cap": limit}
     store.write_file(out_dir / "plan.json", json.dumps(doc, indent=1))
     store.write_file(out_dir / "run.py", RUNNER)
     run_cmd = f"python {_shown(out_dir / 'run.py')}"
-    return {"change": parsed["id"], "plan": plan_id, "dir": str(out_dir), "count": len(mutants),
+    results_shown = _shown(out_dir / "results.jsonl")
+    if kind == "quick":
+        next_cmd = f"`leyline quick --done {store_name} --mutants {results_shown}`"
+    elif kind == "pr":
+        next_cmd = f"`leyline pr --mutants {results_shown}`"
+    elif kind == "custom":
+        next_cmd = f"inspect `{results_shown}`"
+    else:
+        next_cmd = (f"`leyline check {store_name} --mutants {results_shown}`"
+                    " (pass `--tests <file>` only if no test results are recorded for the current code; partial results are read as far as they go)")
+    return {"change": store_name, "kind": kind, "plan": plan_id, "dir": str(out_dir), "count": len(mutants),
             "mutants": [{"id": m["id"], "at": f"{m['file']}:{m['line']}", "operator": m["operator"],
                          "function": m["function_name"], "tests": len(m["stage1"]) + len(m["stage2"])} for m in mutants],
             "no_mutants": no_mutants, "left_without": left_without,
             "run": run_cmd, "results": str(out_dir / "results.jsonl"),
             "next": [f"Run the plan: `{run_cmd}`. It runs the project's tests with each mutant applied, always puts the file back,"
-                     " and may be stopped at any time. Then: `leyline check " + parsed["id"] + " --tests - --mutants "
-                     + _shown(out_dir / "results.jsonl") + "` (the results of a stopped run are read as far as they go)."]
+                     f" and may be stopped at any time. Then: {next_cmd}."]
             if mutants else ["No mutants: nothing the change edited has an operator to break. `check` is as it was."]}
 
 
@@ -362,36 +518,56 @@ whatever happens (an error, a timeout, Ctrl-C). One line per mutant is appended 
 stopped at any time and started again where it was. It runs the project's own tests, as running pytest by hand does.
 A run is given twice the time of the unmutated run, at least 30 seconds (LEYLINE_MUTANT_TIMEOUT sets the seconds).
 """
+import argparse
+import concurrent.futures
+import hashlib
 import json
 import os
-import signal
+import queue
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
-import hashlib
 
 HERE = Path(__file__).resolve().parent
 PLAN = json.loads((HERE / "plan.json").read_text(encoding="utf-8"))
 RESULTS = HERE / "results.jsonl"
 BACKUP = HERE / "backup"
+_LOCK = threading.Lock()
 
 
 def say(text):
-    print(text, flush=True)
+    with _LOCK:
+        print(text, flush=True)
 
 
-def tests(root, ids, fail_fast, timeout):
+def detect_pytest_cmd(override):
+    if override:
+        return shlex.split(override)
+    for cand in ([sys.executable, "-m", "pytest"], ["pytest"], ["uv", "run", "pytest"]):
+        if cand[0] == "pytest" and not shutil.which("pytest"):
+            continue
+        if cand[0] == "uv" and not shutil.which("uv"):
+            continue
+        try:
+            chk = subprocess.run(cand + ["--version"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10)
+            if chk.returncode == 0:
+                return cand
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return [sys.executable, "-m", "pytest"]
+
+
+def tests(root, ids, fail_fast, timeout, pytest_cmd=None):
     """(the names of the tests that failed, seconds) or (None, seconds) when the run went past its timeout."""
-    cmd = [sys.executable, "-m", "pytest", "-q", "--tb=no", "-p", "no:cacheprovider", "-rfE"] + (["-x"] if fail_fast else []) + list(ids)
+    cmd = list(pytest_cmd or [sys.executable, "-m", "pytest"]) + ["-q", "--tb=no", "-p", "no:cacheprovider", "-rfE"] + (["-x"] if fail_fast else []) + list(ids)
     began = time.time()
-    # Python keeps a compiled file while its source has the same size and the same modified time in whole seconds. A
-    # mutant is often the same size as the code it replaces (`-` to `+`), and a quick run writes it within a second of the
-    # last compile, so it would run as the original and be counted as one that survived. Each run gets an empty place for
-    # its compiled files, and reads none the project holds.
-    pyc = tempfile.mkdtemp(prefix="leyline-pyc-")   # not TemporaryDirectory(ignore_cleanup_errors=...): that is 3.10 and this may not be
+    pyc = tempfile.mkdtemp(prefix="leyline-pyc-")
     try:
         done = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
                               env={**os.environ, "PYTHONPYCACHEPREFIX": pyc})
@@ -419,13 +595,105 @@ def restore():
 
 
 def record(rec):
-    with open(RESULTS, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec) + "\n")
+    with _LOCK:
+        with open(RESULTS, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+
+
+def run_one(m, root, known, limit, pytest_cmd, fail_fast_stage1, track_backup=True):
+    path = Path(root) / m["file"]
+    original = path.read_bytes()
+    if track_backup:
+        BACKUP.mkdir(exist_ok=True)
+        (BACKUP / m["id"]).write_bytes(original)
+        (HERE / "applied.json").write_text(json.dumps({"file": str(path), "backup": m["id"]}), encoding="utf-8")
+    rec = {"plan": PLAN["plan"], "id": m["id"], "status": "error", "killed_by": [], "ran": [0, len(m["stage1"]) + len(m["stage2"])]}
+    try:
+        applied = subprocess.run(["git", "-C", root, "apply", str(HERE / m["patch"])], capture_output=True, text=True)
+        if applied.returncode != 0:
+            rec["why"] = "git apply: " + applied.stderr.strip()[-200:]
+        else:
+            failed, _ = tests(root, m["stage1"], fail_fast_stage1, limit, pytest_cmd) if m["stage1"] else ([], 0)
+            rec["ran"][0] = len(m["stage1"])
+            if failed is None:
+                rec.update(status="timeout", killed_by=list(m["stage1"]))
+            else:
+                new = [f for f in failed if f not in known]
+                if new:
+                    rec.update(status="killed", killed_by=sorted(set(new)))
+                elif m["stage2"]:
+                    failed, _ = tests(root, m["stage2"], True, limit, pytest_cmd)
+                    rec["ran"][0] += len(m["stage2"])
+                    if failed is None:
+                        rec.update(status="timeout", killed_by=[])
+                    else:
+                        new = [f for f in failed if f not in known]
+                        rec.update(status="killed" if new else "survived", killed_by=sorted(set(new)))
+                else:
+                    rec.update(status="survived")
+    except Exception as e:
+        rec["why"] = str(e)[:300]
+    finally:
+        path.write_bytes(original)
+        if track_backup:
+            (HERE / "applied.json").unlink(missing_ok=True)
+    record(rec)
+    say("%s %s: %s" % (m["id"], m["operator"], rec["status"]))
+    return rec
+
+
+def make_worktrees(roots, workers):
+    tmp = tempfile.mkdtemp(prefix="leyline-mutants-")
+    created = []
+    wt_pools = {}
+    for root in roots:
+        q = queue.Queue()
+        st = subprocess.run(["git", "-C", root, "status", "--porcelain", "-z", "--untracked-files=all"],
+                            capture_output=True, stdin=subprocess.DEVNULL)
+        dirty = []
+        if st.returncode == 0 and st.stdout:
+            parts = st.stdout.decode("utf-8", errors="replace").split("\0")
+            i = 0
+            while i < len(parts):
+                entry = parts[i]
+                i += 1
+                if len(entry) > 3:
+                    code, rel = entry[:2], entry[3:]
+                    if "R" in code or "C" in code:
+                        i += 1
+                    if not rel.startswith(".leyline/"):
+                        dirty.append(rel)
+        for idx in range(workers):
+            wt = Path(tmp) / ("%s-%d" % (hashlib.sha1(root.encode()).hexdigest()[:8], idx))
+            add = subprocess.run(["git", "-C", root, "worktree", "add", "--detach", str(wt), "HEAD"],
+                                 capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            if add.returncode != 0:
+                raise RuntimeError("git worktree add failed: " + add.stderr.strip())
+            created.append((root, wt))
+            for rel in dirty:
+                src = Path(root) / rel
+                dst = wt / rel
+                if src.is_file():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+                elif dst.is_file():
+                    dst.unlink()
+            q.put(str(wt))
+        wt_pools[root] = q
+    return tmp, created, wt_pools
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Run Leyline mutation plan")
+    parser.add_argument("--pytest-cmd", default=None, help="Override pytest command (e.g. 'uv run pytest')")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel worker count using temporary git worktrees")
+    parser.add_argument("--min-kill-rate", type=float, default=None, help="Exit non-zero if kill rate is below this fraction")
+    parser.add_argument("--fail-fast-stage1", action="store_true", help="Pass -x during stage 1 tests")
+    args = parser.parse_args()
+
     restore()
     done = set()
+    all_recs = {}
     baseline = None
     if RESULTS.exists():
         for line in RESULTS.read_text(encoding="utf-8").splitlines():
@@ -439,6 +707,7 @@ def main():
                 baseline = rec
             elif rec.get("id") and rec.get("status") != "equivalent":
                 done.add(rec["id"])
+                all_recs[rec["id"]] = rec
     if not PLAN["mutants"]:
         say("The plan has no mutants.")
         return 0
@@ -447,6 +716,7 @@ def main():
         if now != info["sha1"]:
             say("%s has changed since the plan was made: make the plan again." % rel)
             return 2
+    pytest_cmd = detect_pytest_cmd(args.pytest_cmd)
     root_of = {m["id"]: PLAN["files"][m["file"]]["root"] for m in PLAN["mutants"]}
     if baseline is None:
         by_root = {}
@@ -455,7 +725,7 @@ def main():
         failed, seconds = [], 0.0
         try:
             for root, ids in by_root.items():
-                f, s = tests(root, sorted(ids), False, None)
+                f, s = tests(root, sorted(ids), False, None, pytest_cmd)
                 failed += f
                 seconds += s
         except RuntimeError as e:
@@ -466,47 +736,58 @@ def main():
         say("Unmutated run: %d failing before any mutant (not counted), %.0f s." % (len(baseline["baseline_failed"]), seconds))
     limit = float(os.environ.get("LEYLINE_MUTANT_TIMEOUT") or max(30.0, 2 * baseline["baseline_seconds"]))
     known = set(baseline["baseline_failed"])
-    for m in PLAN["mutants"]:
-        if m["id"] in done:
-            continue
-        root = root_of[m["id"]]
-        path = Path(root) / m["file"]
-        original = path.read_bytes()
-        BACKUP.mkdir(exist_ok=True)
-        (BACKUP / m["id"]).write_bytes(original)
-        (HERE / "applied.json").write_text(json.dumps({"file": str(path), "backup": m["id"]}), encoding="utf-8")
-        rec = {"plan": PLAN["plan"], "id": m["id"], "status": "error", "killed_by": [], "ran": [0, len(m["stage1"]) + len(m["stage2"])]}
+    todo = [m for m in PLAN["mutants"] if m["id"] not in done]
+    workers = max(1, int(args.workers or 1))
+    if workers > 1 and len(todo) > 1:
+        unique_roots = sorted(set(root_of.values()))
+        tmp, created, wt_pools = None, [], {}
         try:
-            applied = subprocess.run(["git", "-C", root, "apply", str(HERE / m["patch"])], capture_output=True, text=True)
-            if applied.returncode != 0:
-                rec["why"] = "git apply: " + applied.stderr.strip()[-200:]
-            else:
-                failed, _ = tests(root, m["stage1"], False, limit) if m["stage1"] else ([], 0)
-                rec["ran"][0] = len(m["stage1"])
-                if failed is None:
-                    rec.update(status="timeout", killed_by=list(m["stage1"]))
-                else:
-                    new = [f for f in failed if f not in known]
-                    if new:
-                        rec.update(status="killed", killed_by=sorted(set(new)))
-                    elif m["stage2"]:
-                        failed, _ = tests(root, m["stage2"], True, limit)
-                        rec["ran"][0] += len(m["stage2"])
-                        if failed is None:
-                            rec.update(status="timeout", killed_by=[])
-                        else:
-                            new = [f for f in failed if f not in known]
-                            rec.update(status="killed" if new else "survived", killed_by=sorted(set(new)))
-                    else:
-                        rec.update(status="survived")
-        except Exception as e:
-            rec["why"] = str(e)[:300]
+            tmp, created, wt_pools = make_worktrees(unique_roots, min(workers, len(todo)))
+
+            def task(m):
+                orig_root = root_of[m["id"]]
+                wt = wt_pools[orig_root].get()
+                try:
+                    return run_one(m, wt, known, limit, pytest_cmd, args.fail_fast_stage1, track_backup=False)
+                finally:
+                    wt_pools[orig_root].put(wt)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(todo))) as ex:
+                for rec in ex.map(task, todo):
+                    all_recs[rec["id"]] = rec
         finally:
-            path.write_bytes(original)
-            (HERE / "applied.json").unlink(missing_ok=True)
-        record(rec)
-        say("%s %s: %s" % (m["id"], m["operator"], rec["status"]))
-    say("Done. Check the change with: leyline check %s --tests - --mutants %s" % (PLAN["change"], RESULTS))
+            for orig_root, wt in created:
+                subprocess.run(["git", "-C", orig_root, "worktree", "remove", "--force", str(wt)],
+                               capture_output=True, stdin=subprocess.DEVNULL)
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+    else:
+        for m in todo:
+            rec = run_one(m, root_of[m["id"]], known, limit, pytest_cmd, args.fail_fast_stage1, track_backup=True)
+            all_recs[rec["id"]] = rec
+
+    killed = sum(1 for r in all_recs.values() if r.get("status") in ("killed", "timeout"))
+    survived = [m for m in PLAN["mutants"] if all_recs.get(m["id"], {}).get("status") == "survived"]
+    effective = killed + len(survived)
+    kill_rate = (killed / effective) if effective else None
+    if kill_rate is not None:
+        say("Kill rate: %.1f%% (%d/%d killed; %d survived)." % (kill_rate * 100, killed, effective, len(survived)))
+    if survived:
+        say("Top surviving mutants:")
+        for m in survived[:5]:
+            say("  %s %s:%s (%s) in %s" % (m["id"], m["file"], m["line"], m["operator"], m["function_name"]))
+    kind = PLAN.get("kind", "spec")
+    if kind == "quick":
+        say("Done. Check the change with: leyline quick --done %s --mutants %s" % (PLAN["change"], RESULTS))
+    elif kind == "pr":
+        say("Done. Check the change with: leyline pr --mutants %s" % RESULTS)
+    elif kind == "custom":
+        say("Done. Results written to: %s" % RESULTS)
+    else:
+        say("Done. Check the change with: leyline check %s --mutants %s" % (PLAN["change"], RESULTS))
+    if args.min_kill_rate is not None and kill_rate is not None and kill_rate < args.min_kill_rate:
+        say("FAILED: kill rate %.1f%% is below required %.1f%%." % (kill_rate * 100, args.min_kill_rate * 100))
+        return 1
     return 0
 
 
@@ -523,10 +804,7 @@ if __name__ == "__main__":
 # -- the results ----------------------------------------------------------------------------------------------------
 def read_results(con, change_id: str, path) -> dict:
     """The results file of a run of the plan: {"plan", "mutants": {id: mutant}, "results": {id: record}, "baseline_failed",
-    "not_run": [ids], "equivalent": {id: why}} or {"error": ...}. Refused when it was made for another plan, or when a
-    file the plan mutates has changed since the plan was made (the code is not what the results ran against, or a patch
-    was left applied). A file a run was stopped part way is read as far as it goes; a mutant marked `equivalent` by a
-    person, with a reason, is left out of every judgment."""
+    "not_run": [ids], "equivalent": {id: why}} or {"error": ...}."""
     path = Path(path)
     plan_file = path.parent / "plan.json"
     if not path.is_file() or not plan_file.is_file():
@@ -535,7 +813,11 @@ def read_results(con, change_id: str, path) -> dict:
         doc = json.loads(plan_file.read_text(encoding="utf-8"))
     except ValueError:
         return {"error": f"{plan_file} cannot be read"}
-    if doc.get("change") != change_id:
+    accepted_names = {change_id}
+    if not change_id.startswith(("quick-", "pr-")):
+        bare = change_id.removeprefix("spec-")
+        accepted_names |= {bare, "spec-" + bare}
+    if doc.get("change") not in accepted_names:
         return {"error": f"{plan_file} is the plan of {doc.get('change')}, not of {change_id}"}
     roots = store.roots(con)
     for rel, info in doc["files"].items():
@@ -629,16 +911,41 @@ def mark_scenarios(con, scenarios: list[dict], res: dict) -> None:
 
 
 def page_data(res: dict) -> dict:
-    """What the page says about the mutants: the survivors, the equivalent ones, those not run, and what had none."""
+    """What the page says about the mutants: kill rate, by-function stats, survivors, equivalent ones, not run, and none."""
     m = res["mutants"]
     done = [r for r in res["results"].values() if r["status"] in ("killed", "survived", "timeout")]
+    killed = sum(1 for r in done if r["status"] in ("killed", "timeout"))
+    survived_recs = [r for r in done if r["status"] == "survived"]
+    survived_count = len(survived_recs)
+    effective = killed + survived_count
+    kill_rate = round(killed / effective, 4) if effective > 0 else None
+    by_fn_raw: dict[str, dict[str, int]] = defaultdict(lambda: {"killed": 0, "survived": 0})
+    for r in done:
+        x = m.get(r["id"])
+        if not x:
+            continue
+        fn = x["function_name"]
+        if r["status"] in ("killed", "timeout"):
+            by_fn_raw[fn]["killed"] += 1
+        elif r["status"] == "survived":
+            by_fn_raw[fn]["survived"] += 1
+    by_function = {}
+    zero_kill = []
+    for fn, st in sorted(by_fn_raw.items()):
+        eff = st["killed"] + st["survived"]
+        rate = round(st["killed"] / eff, 4) if eff > 0 else None
+        by_function[fn] = {"killed": st["killed"], "survived": st["survived"], "effective": eff, "kill_rate": rate}
+        if eff > 0 and st["killed"] == 0:
+            zero_kill.append(fn)
 
     def line(i):
         x = m[i]
         return {"id": i, "at": f"{x['file']}:{x['line']}", "operator": x["operator"], "function": x["function_name"],
                 "before": x["before"], "after": x["after"], "tests": x["stage1"] + x["stage2"]}
     return {"plan": res["plan"], "count": len(m), "run": len(done),
-            "survived": [line(r["id"]) for r in done if r["status"] == "survived"],
+            "killed": killed, "survived_count": survived_count, "effective": effective, "kill_rate": kill_rate,
+            "by_function": by_function, "zero_kill_functions": zero_kill,
+            "survived": [line(r["id"]) for r in survived_recs],
             "equivalent": [{**line(i), "why": why} for i, why in res["equivalent"].items() if i in m],
             "not_run": [line(i) for i in res["not_run"]], "baseline_failed": res["baseline_failed"],
             "no_mutants": res["no_mutants"], "left_without": res["left_without"]}
@@ -648,7 +955,10 @@ def page_lines(d: Optional[dict]) -> list[str]:
     """The section of the page: "Covered, but not asserted"."""
     if not d:
         return []
-    L = ["", f"**Covered, but not asserted** (mutation plan {d['plan']}: {d['count']} mutants, {d['run']} run):"]
+    rate = f", kill rate {d['kill_rate']:.1%} ({d['killed']}/{d['effective']})" if d.get("kill_rate") is not None else ""
+    L = ["", f"**Covered, but not asserted** (mutation plan {d['plan']}: {d['count']} mutants, {d['run']} run{rate}):"]
+    if d.get("zero_kill_functions"):
+        L.append("- zero-kill functions: " + ", ".join(f"`{fn}`" for fn in d["zero_kill_functions"][:8]))
     if d["survived"]:
         for x in d["survived"]:
             L.append(f"- survived: {x['at']} in {x['function']}, `{x['before']}` as `{x['after']}` ({x['operator']}); ran against"

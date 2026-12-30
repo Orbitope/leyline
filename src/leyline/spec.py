@@ -206,11 +206,53 @@ class _Names:
         self.roots = list(roots.values())
         # a repository, by its id and by its folder's name: how a path in a workspace says which repository it is in
         self.repo_by_dir = {**{Path(p).name: rid for rid, p in roots.items()}, **{rid: rid for rid in roots}}
+        # dotted package dir -> set of (dir_path, module_id_or_None) for greenfield dotted module resolution
+        self.pkg_dirs: dict[tuple[str, ...], set[tuple[str, Optional[str]]]] = defaultdict(set)
+        self.py_dirs: set[str] = set()
+        for r in self.rows:
+            if r["kind"] != "file" or not r["path"] or "/" not in r["path"]:
+                continue
+            d = r["path"].rsplit("/", 1)[0]
+            if r["path"].endswith((".py", ".pyi")):
+                self.py_dirs.add(d)
+            mid = self.module.get(r["id"])
+            parts_d = d.split("/")
+            for start in range(len(parts_d)):
+                self.pkg_dirs[tuple(parts_d[start:])].add((d, mid))
 
     def in_tests(self, i: str) -> bool:
         """Test code: a test, anything in a file that holds tests, or in a module that is mostly such files."""
         n = self.by_id.get(i)
         return bool(n) and (n["kind"] == "test" or n["path"] in self.test_files or self.module.get(i) in self.test_modules)
+
+    def _pkg_dir(self, dotted: list[str]) -> Optional[tuple[str, Optional[str], bool]]:
+        """Resolve a dotted package path (e.g. ['orbitope_balance'] or ['pkg', 'sub']) to (dir_path, module_id, is_py)
+        when it uniquely identifies a mapped package directory or an existing package directory on disk."""
+        key = tuple(dotted)
+        hits = self.pkg_dirs.get(key)
+        if hits:
+            # Prefer exact root/src-prefixed matches when multiple suffixes exist
+            dirs = sorted({d for d, _ in hits})
+            if len(dirs) > 1:
+                preferred = [d for d in dirs if d in ("/".join(dotted), "src/" + "/".join(dotted), "lib/" + "/".join(dotted))]
+                if len(preferred) == 1:
+                    dirs = preferred
+            if len(dirs) == 1:
+                d = dirs[0]
+                mid = next((m for dd, m in hits if dd == d and m), None)
+                return d, mid, d in self.py_dirs
+        # Fallback: check disk across roots for direct or src/ package directory
+        rel = "/".join(dotted)
+        disk_hits = []
+        for root in self.roots:
+            for cand in (rel, f"src/{rel}"):
+                p = root / cand
+                if p.is_dir():
+                    is_py = (p / "__init__.py").is_file() or any(p.glob("*.py"))
+                    disk_hits.append((cand, None, is_py))
+        if len({d for d, _, _ in disk_hits}) == 1:
+            return disk_hits[0]
+        return None
 
     def file(self, written: str) -> list:
         """File or module nodes a written path names: the whole path, or its end. In a workspace, a path may start
@@ -277,6 +319,13 @@ class _Names:
                 files = self._module_file(parts[:-1])
                 if not owners and len(files) == 1 and IDENT.fullmatch(leaf):
                     return self._in_file(files[0], leaf)
+                if not owners and not files and IDENT.fullmatch(leaf) and all(IDENT.fullmatch(p) for p in parts[:-1]):
+                    pkg = self._pkg_dir(parts[:-1])
+                    if pkg is not None:
+                        pkg_dir, mod_id, is_py = pkg
+                        if is_py:
+                            new_path = f"{pkg_dir}/{leaf}.py"
+                            return {"new": new_path, "parent": mod_id, "file": True, "module_name": name, "leaf": leaf}
                 if not owners and not IDENT.fullmatch(parts[-2]):
                     return {"skip": True}
             if not IDENT.fullmatch(leaf):
@@ -311,6 +360,11 @@ class _Names:
 # `SimConfig.QueueSpeed`", "one `Metrics.QueuedVehicles` per env"), shown in the plan but not counted as changed.
 HOME_BEFORE = re.compile(r"\b(?:in|into|inside|to|under|from|of)\s+(?:the\s+)?$", re.I)
 JOINED = re.compile(r"\s*(?:,\s*|/\s*)?(?:(?:and|or|&)\s+)?(?:(?:the|its)\s+)?", re.I)
+LEAD_INTRO = re.compile(
+    r"\s+(?:with|defining|containing|exposing|exporting)\s+(?:a\s+|an\s+|the\s+)?(?:new\s+)?"
+    r"(?:(?:class|classes|function|functions|method|methods|type|types|helper|helpers|dataclass|dataclasses)\s+)?$",
+    re.I,
+)
 CLAUSE = re.compile(r"(?:\band|[,;]|\bthen)\s+(?:then\s+|also\s+)?(?:add|change|update|remove|delete|rename|create|extend|move"
                     r"|register|introduce|implement|replace|modify)\b", re.I)
 
@@ -323,7 +377,13 @@ def _roles(text: str) -> list[tuple[str, str]]:
         k = next((k for k, (a, _, _) in enumerate(occ) if a >= start), None)
         while k is not None and k not in lead:
             lead.add(k)
-            k = k + 1 if k + 1 < len(occ) and JOINED.fullmatch(text[occ[k][1]:occ[k + 1][0]]) else None
+            if k + 1 >= len(occ):
+                break
+            gap = text[occ[k][1]:occ[k + 1][0]]
+            if JOINED.fullmatch(gap) or LEAD_INTRO.fullmatch(gap):
+                k = k + 1
+            else:
+                break
     return [(w, "lead" if k in lead else "home" if HOME_BEFORE.search(text[:a]) else "mention")
             for k, (a, _, w) in enumerate(occ)]
 
@@ -337,9 +397,45 @@ def _narrow(names: _Names, could_be: list[str], context: list[str]) -> list[str]
     return [c for c in could_be if c in names.by_id and (names.by_id[c]["parent_id"] in near or file_of(c) in near)]
 
 
+def _register_planned_file(planned_files: dict[str, str], entry: dict) -> None:
+    path = entry["name"].strip().lstrip("./")
+    planned_files[path] = path
+    base = path.rsplit("/", 1)[-1]
+    planned_files.setdefault(base, path)
+    stem = re.sub(r"\.[^./]+$", "", base)
+    if stem:
+        planned_files.setdefault(stem, path)
+    if entry.get("module_name"):
+        mod = entry["module_name"]
+        planned_files[mod] = path
+        planned_files.setdefault(mod.rsplit(".", 1)[-1], path)
+
+
+def _match_planned_file(planned_files: dict[str, str], ref: str) -> Optional[str]:
+    key = ref.strip().lstrip("./")
+    if key in planned_files:
+        return planned_files[key]
+    for k, path in planned_files.items():
+        if path.endswith("/" + key):
+            return path
+    if "." in key and "/" not in key:
+        slash = key.replace(".", "/")
+        hits = sorted({
+            path for path in planned_files.values()
+            if (stem_path := re.sub(r"\.[^./]+$", "", path)) == slash or stem_path.endswith("/" + slash)
+        })
+        if len(hits) == 1:
+            return hits[0]
+    return None
+
+
 def _targets(names: _Names, parsed: dict) -> tuple[list[dict], list[dict]]:
     """Turn tasks into change targets. Returns (targets, per-task links)."""
     targets, links, seen = [], [], set()
+    planned_files: dict[str, str] = {}
+    planned_types: dict[str, dict] = {}
+    deferred: list[tuple[dict, list[tuple[str, dict, bool]], list[str]]] = []
+
     for t in parsed["tasks"]:
         link = {"key": t["key"], "text": t["text"], "action": t["action"], "nodes": [], "new": [], "ambiguous": [], "unknown": [],
                 "into": [], "notes": [], "mentions": [], "mention_ids": [],
@@ -377,16 +473,24 @@ def _targets(names: _Names, parsed: dict) -> tuple[list[dict], list[dict]]:
         resolved += [(w, {"ids": [h["id"] for h in names.file(w)]}, True) for w in dict.fromkeys(BARE_PATH.findall(unquoted))
                      if names.file(w)]
         files = {i for _, r, _ in resolved for i in r.get("ids", []) if names.by_id[i]["kind"] == "file"}
+        task_new_files = list(dict.fromkeys(
+            r["new"] for _, r, _ in resolved if "new" in r and r.get("file")
+        ))
         names_code = any("ids" in r or r.get("parent") or r.get("file") for _, r, _ in resolved)
+        pending_notes: list[tuple[str, dict, bool]] = []
         for written, r, bare in resolved:
             if r.get("skip"):
                 continue
             if "note" in r:
-                link["notes"].append(r["note"])
+                pending_notes.append((written, r, bare))
                 continue
             if "new" in r and not r.get("parent") and not r.get("file") and len(files) == 1:
                 f = names.by_id[next(iter(files))]   # "add `func` in `build_cases.py`": the file is its home
                 r = {"new": r["new"], "parent": f["id"], "label": f"{f['name']}: {r['new']}"}
+            if "new" in r and not r.get("parent") and not r.get("file") and len(task_new_files) == 1 and "." not in r["new"] and IDENT.fullmatch(r["new"]) and not re.fullmatch(r"[A-Z0-9_]+", r["new"]):
+                nf = task_new_files[0]
+                base_nf = nf.rsplit("/", 1)[-1]
+                r = {"new": r["new"], "parent": None, "planned_file": nf, "label": f"{base_nf}: {r['new']}"}
             if "ids" in r and (t["action"] == "add" or bare) and all(names.by_id[i]["kind"] in ("type", "file", "module") for i in r["ids"]):
                 link["into"].extend(r["ids"])   # "add X to `Foo`": Foo is where it goes, not something whose behavior changes
             elif "ids" in r:
@@ -399,16 +503,114 @@ def _targets(names: _Names, parsed: dict) -> tuple[list[dict], list[dict]]:
                         targets.append({"id": i, "action": action, "note": f"task {t['key']}: {t['text'][:120]}"})
             elif "ambiguous" in r:
                 link["ambiguous"].append({"written": written, "could_be": r["ambiguous"]})
-            elif r.get("parent") or r.get("file") or (t["action"] == "add" and not names_code and not re.fullmatch(r"[A-Z0-9_]+", r["new"])):
+            elif r.get("parent") or r.get("file") or r.get("planned_file") or (t["action"] == "add" and not names_code and not re.fullmatch(r"[A-Z0-9_]+", r["new"])):
                 owner = names.by_id[r["parent"]]["name"] + "." if r.get("parent") in names.by_id else ""
-                link["new"].append({"name": r["new"], "parent": r.get("parent"), "label": r.get("label") or owner + r["new"],
-                                    **({"file": True} if r.get("file") else {})})
+                entry = {"name": r["new"], "parent": r.get("parent"), "label": r.get("label") or owner + r["new"],
+                         **({"file": True} if r.get("file") else {}),
+                         **({"module_name": r["module_name"]} if r.get("module_name") else {}),
+                         **({"planned_file": r["planned_file"]} if r.get("planned_file") else {})}
+                link["new"].append(entry)
+                if r.get("file"):
+                    _register_planned_file(planned_files, entry)
+                elif IDENT.fullmatch(r["new"].split(".")[-1]):
+                    sym = r["new"].split(".")[-1]
+                    planned_types.setdefault(sym, {"home_file": r.get("planned_file"), "parent": r.get("parent")})
                 if r.get("parent"):
                     targets.append({"action": "add", "name": r["new"], "parent": r["parent"],
                                     "note": f"task {t['key']}", "used_by": [], "related": list(link["mention_ids"])})
             else:   # a word in backticks that is not on the map: an issue code, a value, a type of effect
-                link["notes"].append(f"`{written}` is not on the map; read as a word, not code")
+                pending_notes.append((written, r, bare))
+        deferred.append((link, pending_notes, task_new_files))
         links.append(link)
+
+    # Pass 2: resolve intra-spec references to planned files and planned types declared in earlier/other tasks.
+    for link, pending_notes, task_new_files in deferred:
+        # 2a. Attach any still-homeless new entries if they match planned files or planned types.
+        for entry in link["new"]:
+            if entry.get("file") or entry.get("parent") or entry.get("planned_file"):
+                continue
+            raw = entry["name"]
+            if "." in raw:
+                prefix, leaf = raw.rsplit(".", 1)
+                if not IDENT.fullmatch(leaf):
+                    continue
+                pf = _match_planned_file(planned_files, prefix)
+                if pf:
+                    entry["planned_file"] = pf
+                    entry["label"] = f"{pf.rsplit('/', 1)[-1]}: {leaf}"
+                    planned_types.setdefault(leaf, {"home_file": pf, "parent": None})
+                elif prefix in planned_types:
+                    info = planned_types[prefix]
+                    entry["planned_parent"] = prefix
+                    if info.get("home_file"):
+                        entry["planned_file"] = info["home_file"]
+                    entry["label"] = f"{prefix}.{leaf}"
+            elif raw in planned_types:
+                info = planned_types[raw]
+                if info.get("home_file"):
+                    entry["planned_file"] = info["home_file"]
+                    entry["label"] = f"{info['home_file'].rsplit('/', 1)[-1]}: {raw}"
+                elif info.get("parent") in names.by_id:
+                    entry["parent"] = info["parent"]
+                    entry["label"] = f"{names.by_id[info['parent']]['name']}.{raw}"
+            elif len(task_new_files) == 1 and IDENT.fullmatch(raw) and not re.fullmatch(r"[A-Z0-9_]+", raw):
+                entry["planned_file"] = task_new_files[0]
+                entry["label"] = f"{task_new_files[0].rsplit('/', 1)[-1]}: {raw}"
+                planned_types.setdefault(raw, {"home_file": task_new_files[0], "parent": None})
+
+        # 2b. Re-check deferred notes (`file.py: sym` or non-add `<mod>.<sym>` / `<NewType>.<member>` / `<sym>`).
+        for written, r, _ in pending_notes:
+            w = written.strip()
+            matched = False
+            m_file = re.fullmatch(r"(" + FILE_NAME.pattern + r")\s*::?\s*([A-Za-z_$][\w$.]*)(?:\(.*\))?", w)
+            if m_file and "is not a file on the map" in r.get("note", ""):
+                pf = _match_planned_file(planned_files, m_file.group(1))
+                if pf:
+                    sym = m_file.group(2)
+                    entry = {"name": sym, "parent": None, "planned_file": pf, "label": f"{pf.rsplit('/', 1)[-1]}: {sym}"}
+                    link["new"].append(entry)
+                    planned_types.setdefault(sym.split(".")[-1], {"home_file": pf, "parent": None})
+                    matched = True
+            elif "note" not in r and "new" in r:
+                name_clean = r["new"]
+                if "." in name_clean:
+                    prefix, leaf = name_clean.rsplit(".", 1)
+                    if IDENT.fullmatch(leaf):
+                        pf = _match_planned_file(planned_files, prefix)
+                        if pf:
+                            entry = {"name": leaf, "parent": None, "planned_file": pf, "label": f"{pf.rsplit('/', 1)[-1]}: {leaf}"}
+                            link["new"].append(entry)
+                            planned_types.setdefault(leaf, {"home_file": pf, "parent": None})
+                            matched = True
+                        elif prefix in planned_types:
+                            info = planned_types[prefix]
+                            entry = {"name": leaf, "parent": None, "planned_parent": prefix, "label": f"{prefix}.{leaf}",
+                                     **({"planned_file": info["home_file"]} if info.get("home_file") else {})}
+                            link["new"].append(entry)
+                            matched = True
+                elif name_clean in planned_types:
+                    info = planned_types[name_clean]
+                    entry = {"name": name_clean, "parent": info.get("parent"),
+                             **({"planned_file": info["home_file"]} if info.get("home_file") else {}),
+                             "label": (f"{info['home_file'].rsplit('/', 1)[-1]}: {name_clean}" if info.get("home_file")
+                                       else name_clean)}
+                    link["new"].append(entry)
+                    matched = True
+                elif _match_planned_file(planned_files, name_clean):
+                    pf = _match_planned_file(planned_files, name_clean)
+                    link["new"].append({"name": pf, "parent": None, "file": True, "label": pf})
+                    matched = True
+                elif len(task_new_files) == 1 and IDENT.fullmatch(name_clean) and not re.fullmatch(r"[A-Z0-9_]+", name_clean):
+                    pf = task_new_files[0]
+                    link["new"].append({"name": name_clean, "parent": None, "planned_file": pf, "label": f"{pf.rsplit('/', 1)[-1]}: {name_clean}"})
+                    planned_types.setdefault(name_clean, {"home_file": pf, "parent": None})
+                    matched = True
+            if not matched:
+                if "note" in r:
+                    link["notes"].append(r["note"])
+                else:
+                    link["notes"].append(f"`{written}` is not on the map; read as a word, not code")
+
     return targets, links
 
 
@@ -537,7 +739,7 @@ def brief(con, change_dir: str | Path, write: bool = True, new_baseline: bool = 
         gaps += [f"task {l['key']}: `{a['written']}` could be {len(a['could_be'])} things; write it as `Owner.Name` or"
                  f" `path/to/file: Name`" for a in l["ambiguous"]]
         gaps += [f"task {l['key']}: new `{n['name']}` has no stated home; write it as {HOMES}"
-                 for n in l["new"] if not n["parent"] and not n.get("file")]
+                 for n in l["new"] if not n["parent"] and not n.get("file") and not n.get("planned_file") and not n.get("planned_parent")]
         # A task that names no code (docs, a mutant list in a file the map does not read) is for the person to check.
         l["by_you"] = not (l["nodes"] or l["new"] or l["into"] or l["scenarios"])
     gaps += [f"must be edited but no task covers it: {m['name']} ({m.get('note', '')})" for m in uncovered]
@@ -1161,7 +1363,9 @@ def review_lines(found: list[dict], kinds: list[str], full: bool = True) -> list
             return text if text.endswith((".", "!", "?")) else text + "."
         L += [f"- {f['severity']}: {said(f['claim'])} **{f['status'].capitalize()}**"
               + (f": {said(f['resolution'])}" if f["resolution"] else ".")
-              + (f" (Matched a past decision: {said(f['learned']['reason'])})" if f.get("learned") else "") for f in closed]
+              + (f" (Matched a past decision: {said(f['learned']['reason'])})" if f.get("learned") else "") for f in closed[:5]]
+        if len(closed) > 5:
+            L.append(f"- and {len(closed) - 5} more settled findings (`leyline spec findings`)")
     return L
 
 
@@ -1204,7 +1408,9 @@ def brief_text(b: dict) -> str:
         L.append(f"{_n(n, 'thing changes', 'things change')}, {s['must_edit']} more must be edited with {'it' if n == 1 else 'them'},"
                  f" and {s['reached']} {'is' if s['reached'] == 1 else 'are'} reached without needing an edit, across"
                  f" {_n(s['modules'], 'module')}. {_n(s['tests_to_run'], 'existing test runs', 'existing tests run')}"
-                 " through the change.")
+                 " through the change."
+                 + (f" Run targeted tests: `leyline affected-tests {(b.get('change_id') or d.name).removeprefix('spec-')}`."
+                    if s["tests_to_run"] > 0 else ""))
         L += ["", "*Must be edited*: code that breaks unless it changes too, such as the callers of a function whose parameters "
                   "change. *Reached*: code that runs into the change, directly or through other calls; it needs no edit but may "
                   "behave differently.", ""]
@@ -1460,7 +1666,7 @@ def verify(con, change_dir: str | Path, before_run: Optional[str] = None, after_
                           "result_names": [r["name"] for r in rows],
                           "message": (failed[0]["message"] or "") if failed else ""})
 
-    tasks, declared, named = [], set(), set()
+    tasks, declared, named, planned_file_ids = [], set(), set(), set()
     for row in items:
         extra = json.loads(row["attrs"] or "{}")
         ids, new = json.loads(row["nodes"] or "[]"), extra.get("new", [])
@@ -1475,12 +1681,35 @@ def verify(con, change_dir: str | Path, before_run: Optional[str] = None, after_
         made = []
         for n in new:
             if n.get("file"):
-                found = bool(names.file(n["name"]))
+                hits_f = names.file(n["name"])
+                planned_file_ids |= {f["id"] for f in hits_f}
+                declared |= {f["id"] for f in hits_f}
+                found = bool(hits_f)
             else:
                 leaf = n["name"].split(".")[-1]
-                found_ids = [a for a in added if names.by_id.get(a) is not None and names.by_id[a]["name"] == leaf
-                             and (not n.get("parent") or names.by_id[a]["parent_id"] == n["parent"]
-                                  or n["parent"] in home.get(a, ()) or a.startswith(n["parent"] + "."))]
+                pf = n.get("planned_file")
+                pp = n.get("planned_parent")
+                found_ids = []
+                for a in added:
+                    row_a = names.by_id.get(a)
+                    if row_a is None or row_a["name"] != leaf:
+                        continue
+                    if n.get("parent"):
+                        ok = (row_a["parent_id"] == n["parent"] or n["parent"] in home.get(a, ())
+                              or a.startswith(n["parent"] + "."))
+                    elif pp:
+                        par = names.by_id.get(row_a["parent_id"])
+                        ok = par is not None and par["name"] == pp
+                        if ok and pf:
+                            p_a = row_a["path"] or ""
+                            ok = p_a == pf or p_a.endswith("/" + pf) or p_a.endswith("/" + pf.rsplit("/", 1)[-1])
+                    elif pf:
+                        p_a = row_a["path"] or ""
+                        ok = p_a == pf or p_a.endswith("/" + pf) or p_a.endswith("/" + pf.rsplit("/", 1)[-1])
+                    else:
+                        ok = True
+                    if ok:
+                        found_ids.append(a)
                 declared |= set(found_ids)
                 found = bool(found_ids)
             if found:
@@ -1518,8 +1747,8 @@ def verify(con, change_dir: str | Path, before_run: Optional[str] = None, after_
     # A new or edited test is how a scenario gets proven, not an edit outside the spec.
     tests_touched = [n for n in review["not_predicted"] if n["id"] in test_ids or n["id"].split("/test:")[0] in test_ids and "/test:" in n["id"]
                      or TEST_FILE.search(n.get("path") or "")]
-    # "Add X to `Foo`" covers whatever is new or edited inside Foo.
-    into = {i for row in items for i in json.loads(row["attrs"] or "{}").get("into", [])}
+    # "Add X to `Foo`" covers whatever is new or edited inside Foo (and newly created planned files).
+    into = {i for row in items for i in json.loads(row["attrs"] or "{}").get("into", [])} | planned_file_ids
     inside = {r[0] for i in into for r in con.execute("SELECT node_id FROM ancestry WHERE file_id = ? OR module_id = ?", (i, i))}
 
     def in_container(i):
@@ -1596,7 +1825,19 @@ def verify(con, change_dir: str | Path, before_run: Optional[str] = None, after_
            "done_as_agreed": not verdict, "why_not": verdict, "verdicts": judged, "view_id": review.get("view_id")}
     if mutants is not None:
         from . import mutants as mutants_mod
-        out["mutants"] = mutants_mod.page_data(mutants)
+        md = mutants_mod.page_data(mutants)
+        out["mutants"] = md
+        mcfg = verdicts.load_mutants_config(parsed["dir"])
+        if mcfg["min_kill_rate"] is not None and md.get("kill_rate") is not None and md["kill_rate"] < mcfg["min_kill_rate"]:
+            verdict.append(f"mutant kill rate {md['kill_rate']:.1%} is below {mcfg['min_kill_rate']:.1%}")
+            out["done_as_agreed"] = False
+        if mcfg["block_zero_kill_functions"] and md.get("zero_kill_functions"):
+            verdict.append(f"zero-kill mutated functions: {', '.join(md['zero_kill_functions'][:5])}")
+            out["done_as_agreed"] = False
+    from . import hygiene
+    hygiene_items = hygiene.check(con, touched, added)
+    if hygiene_items:
+        out["hygiene"] = hygiene_items
     from . import diagrams   # the changed code as it runs now, and the calls and channel links it gained and lost
     out["how_it_runs"] = diagrams.safe(diagrams.for_snapshot, diff.snapshot_path(con, cid), con,
                                        [n["id"] for k in ("edited", "resigned", "added") for n in g[k]]
@@ -1693,6 +1934,9 @@ def verify_text(v: dict) -> str:
     if v.get("mutants"):
         from . import mutants as mutants_mod
         L += mutants_mod.page_lines(v["mutants"])
+    if v.get("hygiene"):
+        from . import hygiene
+        L += hygiene.summary_lines(v["hygiene"])
     if v["drift"]:
         L += ["", "**Changed, but not in the spec:**"] + [_drift_line(n) for n in v["drift"][:25]]
     if v.get("helpers_added"):
@@ -1814,17 +2058,17 @@ def review_facts(con, change_dir: str | Path, reviewer: Optional[str] = None) ->
     for i in tasked:   # a named type stands for its functions
         if names.by_id[i]["kind"] == "type":
             fns += [r["id"] for r in names.rows if r["parent_id"] == i and r["kind"] == "callable"]
-    hot = hot_functions(con, names, fns)
-    perf_tests = _speed_tests(con, set(fns), b.get("self_tests"))
     la = b["left_alone"]
     imp = b["impact"] if "error" not in b["impact"] else {}
     from . import learnings
-    return {
+    out = {
         "change_id": b["change_id"], "title": b["title"],
         "learnings_that_apply": learnings.applying(con, b["change_id"], tasked),   # past decisions: read these first
         "learnings_unreadable": learnings.unreadable(con),   # so an empty list above is not taken as "none apply"
         "related_changes": b.get("related_changes") or {},   # earlier changes to the same code
-        "logic": {
+    }
+    if reviewer in (None, "logic"):
+        out["logic"] = {
             "must_edit_with_no_task": b["must_edit_uncovered"],
             "channels_crossed": imp.get("channels") or [],
             "other_ends_of_those_channels_no_task_names": b.get("must_agree") or [],
@@ -1840,8 +2084,11 @@ def review_facts(con, change_dir: str | Path, reviewer: Optional[str] = None) ->
             "spec_problems": b["gaps"],
             "ask": "For each list: is the spec wrong, or is the map? Read the code before filing. Then ask what the scenarios "
                    "leave out: error paths, empty inputs, ordering, the second caller, the other end of each channel.",
-        },
-        "performance": {
+        }
+    if reviewer in (None, "performance"):
+        hot = hot_functions(con, names, fns)
+        perf_tests = _speed_tests(con, set(fns), b.get("self_tests"))
+        out["performance"] = {
             "changed_functions_by_how_much_runs_through_them": hot[:25],
             "tests_that_measure_speed": perf_tests[:20],
             "speed_tests_note": "Tests in files or suites named for speed (perf, bench, budget, latency, throughput), and"
@@ -1849,6 +2096,53 @@ def review_facts(con, change_dir: str | Path, reviewer: Optional[str] = None) ->
                                 if perf_tests else "No test on the map measures speed.",
             "ask": "A function most flows pass through is on a hot path. For each one the spec changes: does the change add work "
                    "per call, allocation, I/O or a process hop? Name the test that would show a regression, or say none exists.",
-        },
-        "how_to_file": "Call spec_finding with a claim, a severity, node ids as evidence, and the change to the spec you propose.",
-    }
+        }
+    out["how_to_file"] = "Call spec_finding with a claim, a severity, node ids as evidence, and the change to the spec you propose."
+    return out
+
+
+def facts_markdown(r: dict) -> str:
+    """Render review_facts() as concise Markdown for reviewer prompts."""
+    if "error" in r:
+        return f"Error: {r['error']}\n"
+    L = [f"# Review facts: {r.get('change_id', '')}", ""]
+    if r.get("title"):
+        L += [f"**{r['title']}**", ""]
+    if r.get("what_it_says_it_does"):
+        L += [f"Intent: {r['what_it_says_it_does']}", ""]
+    if r.get("learnings_that_apply"):
+        L += ["## Past decisions (learnings)", ""]
+        for x in r["learnings_that_apply"][:10]:
+            stale = " (STALE: code changed)" if x.get("stale") else ""
+            L.append(f"- `{x.get('id', '')}`{stale}: {x.get('reason') or x.get('claim') or ''}")
+        L.append("")
+    for section in ("logic", "performance"):
+        sec = r.get(section)
+        if not isinstance(sec, dict):
+            continue
+        L += [f"## {section.capitalize()}", ""]
+        for k, v in sec.items():
+            if k == "ask":
+                L += ["", f"*Ask:* {v}"]
+            elif isinstance(v, list):
+                if not v:
+                    continue
+                L.append(f"- **{k.replace('_', ' ')}** ({len(v)}):")
+                for item in v[:8]:
+                    if isinstance(item, dict):
+                        label = item.get("name") or item.get("field") or item.get("changed") or item.get("pattern") or item.get("new") or str(item)[:100]
+                        L.append(f"  - `{label}`")
+                    else:
+                        L.append(f"  - {str(item)[:140]}")
+                if len(v) > 8:
+                    L.append(f"  - and {len(v) - 8} more")
+            elif isinstance(v, dict):
+                non_empty = {dk: dv for dk, dv in v.items() if dv}
+                if non_empty:
+                    L.append(f"- **{k.replace('_', ' ')}**: {', '.join(f'{dk}={len(dv) if isinstance(dv, list) else dv}' for dk, dv in non_empty.items())}")
+            elif v:
+                L.append(f"- **{k.replace('_', ' ')}**: {v}")
+        L.append("")
+    if r.get("how_to_file"):
+        L.append(f"How to file: {r['how_to_file']}")
+    return "\n".join(L) + "\n"

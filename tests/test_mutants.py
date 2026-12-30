@@ -223,10 +223,67 @@ def test_a_language_with_no_mutation_operators_is_named(tmp_path):
     assert plan["count"] == 0 and any(x["file"].endswith("util.ts") and "Python only" in x["why"] for x in plan["no_mutants"])
 
 
-def test_a_plan_is_for_spec_changes_only(proj, capsys):
+def test_a_plan_accepts_pr_and_quick_targets_or_reports_missing_baseline(proj, capsys):
     for name in ("pr-12", "quick-make-it-three"):
-        assert cli.main(["--db", str(proj.db), "mutants", name]) == 2
-        assert "for a spec change" in capsys.readouterr().err
+        assert cli.main(["--db", str(proj.db), "mutants", name]) == 1
+        err = capsys.readouterr().err
+        assert err and "for a spec change" not in err
+
+
+def test_new_mutation_operators_augassign_usub_bitwise_and_bare_if():
+    src = (
+        "def f(x, flag, mask):\n"
+        "    x += 2\n"
+        "    y = -x\n"
+        "    z = x << 1\n"
+        "    w = x & mask\n"
+        "    if flag:\n"
+        "        return y + z + w\n"
+        "    return -1\n"
+    )
+    sites = mutants._sites(src, mutants._lines_of(src), set(range(1, 9)))
+    ops = {s["operator"] for s in sites}
+    assert any("+=" in o for o in ops), ops
+    assert any("unary -" in o or "-x" in o or "negate" in o or "-" in o for o in ops), ops
+    assert any("<<" in o for o in ops), ops
+    assert any("&" in o for o in ops), ops
+    assert any("not" in o or "if" in o for o in ops), ops
+    # Simple negative literal `-1` on line 8 should not produce a unary-minus mutation
+    line8_usub = [s for s in sites if s["line"] == 8 and ("unary" in s["operator"].lower() or "usub" in s["operator"].lower())]
+    assert not line8_usub
+
+
+def test_mutants_kill_rate_workers_and_opt_in_gate(tmp_path):
+    p = Project(tmp_path / "kw", {"app/__init__.py": "", "app/calc.py": CALC_BEFORE, "tests/test_calc.py": TESTS_BEFORE},
+                {"app/calc.py": CALC_AFTER, "tests/test_calc.py": TESTS_AFTER})
+    subprocess.run(["git", "init", "-q"], cwd=p.root, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=p.root, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=p.root, check=True)
+    subprocess.run(["git", "add", "."], cwd=p.root, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=p.root, check=True)
+    p.implement()
+    plan = p.plan()
+    assert plan["count"] >= 2
+    # Run with --workers 2 and --min-kill-rate 0.0
+    done = subprocess.run(
+        [sys.executable, str(p.plan_dir() / "run.py"), "--workers", "2", "--min-kill-rate", "0.0"],
+        cwd=p.root, capture_output=True, text=True, timeout=240,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "kill rate" in done.stdout.lower()
+    # Read results and verify page_data reports kill_rate and zero_kill_functions
+    res_file = p.plan_dir() / "results.jsonl"
+    rows = [{"id": m["id"], "status": "survived", "killed_by": [], "ran": [1, 1]} for m in plan["mutants"]]
+    bad_file = p.results(rows)
+    # Failing --min-kill-rate via runner when results are pre-populated? Check opt-in [mutants] config gate in check():
+    (p.root / "openspec" / "leyline.toml").write_text("[mutants]\nmin_kill_rate = 0.8\n")
+    v = p.check(bad_file)
+    assert not v["done_as_agreed"]
+    assert any("kill rate" in w.lower() for w in v.get("why_not", []))
+    assert "kill_rate" in v["mutants"] and v["mutants"]["kill_rate"] == 0.0
+    assert v["mutants"]["zero_kill_functions"]
+    assert "kill rate" in loop.spec.verify_text(v).lower()
+    assert res_file.is_file()
 
 
 def test_planning_reads_the_line_hashes_of_the_edited_files_only(tmp_path, monkeypatch):

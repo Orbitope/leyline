@@ -282,12 +282,8 @@ def _file_repo(con, path: str) -> Optional[str]:
     return r[0] if r else None
 
 
-def select(con, change_id: str) -> dict:
-    """The tests to run for a change, why each one, and a command that runs them where the runner is known."""
-    changed, err = change_code(con, change_id)
-    if err:
-        return {"error": err}
-    fns = _expand(con, changed)
+def _select_for_fns(con, label: str, fns: set, note_extra: str = "") -> dict:
+    """Select tests and runnable commands for a set of function/test node ids."""
     fns -= {r[0] for r in con.execute("SELECT id FROM nodes WHERE id IN (SELECT value FROM json_each(?)) AND name LIKE '<%'",
                                       (_json(fns),))}   # a file's top level runs on import, under no one test
     picked: dict[str, dict] = {}
@@ -348,9 +344,40 @@ def select(con, change_id: str) -> dict:
             "No per-test coverage is imported, so these are the tests whose path on the map passes through the change."
             " Import it (`pytest --cov=<package> --cov-context=test`, then `leyline coverage .coverage`) to pick by"
             " what each test ran.")
-    return {"change_id": change_id, "basis": basis, "tests": tests, "commands": commands(con, tests),
+    if note_extra:
+        note = note_extra + " " + note
+    return {"change_id": label, "basis": basis, "tests": tests, "commands": commands(con, tests),
             "changed_functions": len(fns), "changed_not_measured": [_label(con, i) for i in unmeasured][:30] if measured else [],
             "note": note}
+
+
+def select(con, change_id: str) -> dict:
+    """The tests to run for a change, why each one, and a command that runs them where the runner is known."""
+    changed, err = change_code(con, change_id)
+    if err:
+        return {"error": err}
+    return _select_for_fns(con, change_id, _expand(con, changed))
+
+
+def select_names(con, written: list[str]) -> dict:
+    """The tests to run for named symbols, files or constants without needing a spec or baseline."""
+    from . import quick, spec
+    if not written:
+        return {"error": "pass a change id or one or more names (`--about NAME ...`)."}
+    names = spec._Names(con)
+    r = quick.resolve(con, names, written, " ".join(written))
+    target_ids = {t["id"] for t in r["targets"] if t.get("id")}
+    if not target_ids:
+        bad = ", ".join(f"`{u['written']}`" for u in r["unplaced"]) or ", ".join(f"`{w}`" for w in written)
+        return {"error": f"none of the names is code on the map: {bad}."}
+    extra = ""
+    if r["unplaced"]:
+        extra = "Not placed: " + ", ".join(f"`{u['written']}`" for u in r["unplaced"]) + "."
+    out = _select_for_fns(con, ", ".join(written), _expand(con, target_ids), note_extra=extra)
+    out["names"] = written
+    if r["unplaced"]:
+        out["unplaced"] = r["unplaced"]
+    return out
 
 
 def measured_tests(con, ids) -> list[dict]:
@@ -458,7 +485,7 @@ def commands(con, tests: list[dict]) -> list[dict]:
         if runner == "pytest":
             if len(items) > 200:   # too long for one command line: run their files
                 items = list(dict.fromkeys(i.split("::", 1)[0] for i in items))
-            cmd = "pytest " + " ".join(shlex.quote(i) for i in items)
+            cmd = "pytest -rA " + " ".join(shlex.quote(i) for i in items)
         elif runner == "vitest":
             cmd = "npx vitest run " + " ".join(shlex.quote(i) for i in items)
         elif runner == "dotnet":

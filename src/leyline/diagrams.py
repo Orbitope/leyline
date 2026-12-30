@@ -638,11 +638,13 @@ def section(view: Optional[dict], heading: str) -> list[str]:
     page)."""
     if not view or view.get("error"):
         return []
+    changes = view.get("changes") or {}
+    edges_changed = any(changes.get(k) for k in ("calls_added", "calls_removed", "channels_added", "channels_removed"))
     L = ["", heading, ""]
-    if view.get("before"):
+    if view.get("before") and edges_changed:
         L += markdown(view["before"], "**Before**: the code the change edits, as it ran at the baseline (drawn from the"
                       " baseline alone):", "The code the change edits is shaded.") + [""]
-    elif view.get("before_missing"):
+    elif view.get("before_missing") and edges_changed:
         L += [_NO_BEFORE.get(view["before_missing"], _NO_BEFORE["unbacked"]), ""]
     L += markdown(view.get("after"), "**After**: the changed code as it runs now:") or [
         "Nothing in the changed code is on the map as a function to draw."]

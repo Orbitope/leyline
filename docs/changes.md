@@ -20,9 +20,11 @@ leyline spec verify openspec/changes/<id> --before before --after after   # afte
 ```
 
 `plan` is `brief` after re-indexing changed code, and records the test output you pass it under
-`before:spec-<id>`. `check` re-indexes, records its test output under `after:spec-<id>`, and runs `verify`
-with both. Before re-indexing, both compare each source file's hash with the store, so an unchanged
-repository is not indexed again.
+`before:spec-<id>` (reusing a matching baseline run automatically when the code fingerprint has not changed; test
+output accepts JUnit XML `--junitxml` as well as runner text). `check` re-indexes, records its test output under
+`after:spec-<id>`, and runs `verify` with both. Before re-indexing, both compare each source file's hash with the
+store, so an unchanged repository is not indexed again. Pass `--compact` (or `LEYLINE_COMPACT=1`) for concise output
+or `--page` to print the full `leyline.md` body.
 
 node --test's TAP writes a tab in a test's name and a backslash followed by `t` the same way (`\\t`, and so
 for `\n`, `\r`, `\b`, `\f`, `\v`); Leyline reads it as the tab, so a name with a literal `\t` in it may not
@@ -138,7 +140,9 @@ with node ids written without the repository's id so another clone reads them. C
 survives a fresh map, and wins over the store. A living spec's name is read against its own anchors, or those
 of the change that wrote it. A name with no anchor is checked by name only. When the specs and the code agree,
 `leyline drift --accept` records the code as it is now; code that is gone stays reported until the spec stops
-naming it.
+naming it. `leyline drift --update` refreshes `ok`/`body` hashes and clean unanchored names without accepting
+`gone`, `renamed`, `moved`, `signature` or `ambiguous` items. Pass `--no-refresh` to skip re-mapping or
+`--compact` for concise output.
 
 `leyline plan` reads the same anchors: a new change whose tasks touch drifted code lists, under "Specs that no
 longer match code this change touches", lines such as "The living spec engine/spec.md names `Engine.start`,
@@ -211,7 +215,8 @@ blocking = ["unedited-callers", "still-called", "failing-rules", "open-high-find
 
 The kinds are `unedited-callers`, `still-called`, `failing-rules`, `open-high-findings`, `open-medium-findings`
 (medium or high), `open-findings` (any severity), `other-ends` (the other end of a channel the edit changed, not
-edited) and `untested` (changed code no test on the map reaches). `blocking = []` lets everything through.
+edited), `untested` (changed code no test on the map reaches), and opt-in `hygiene` (deterministic static hygiene
+checks) and `mutants` (results passed via `--mutants`). `blocking = []` lets everything through.
 
 In CI, check the pull request's head out with enough history to find where it left the base:
 
@@ -235,8 +240,10 @@ pytest -rA | leyline quick --done quick-make-the-retry-count-3 --tests -
 
 Before the edit it looks up the named code as a task's names are looked up (`--about`, or names in backticks in the
 sentence; a constant the map has no node for is found where it is set, with the functions that read it), assesses what
-it reaches, records the test run, keeps a baseline, and prints a short page: what it will touch, what must be edited
-with it, the channels it touches or is reached across, the tests that run it, and the command to run when done.
+it reaches, records the test run (or reuses a matching baseline run), keeps a baseline, and prints a short page: what
+it will touch, what must be edited with it, the channels it touches or is reached across, the tests that run it, and
+the command to run when done. Pass `--plan FILE` to link an external plan markdown file (which treats `grown` as
+informational rather than escalating).
 
 After the edit, `--done` maps the code again and compares it with the baseline as `leyline pr` compares a branch with its
 base. One line gives the verdict, then four items, each proven, partial, contradicted, inconclusive or needs a person:
@@ -244,7 +251,8 @@ the edits stayed in the named code (a new helper only it calls, and a caller upd
 count as part of it), no caller was left broken, no test broke against the run from before, and a test that passed ran
 the changed code. It exits 0 when nothing that blocks is left (by default partial, contradicted and inconclusive; the
 project's `openspec/leyline.toml` applies). An edit that belongs but was not named is named afterwards, keeping the
-baseline: `leyline quick --done <id> --about <name>`.
+baseline: `leyline quick --done <id> --about <name>`. Pass `--mutants FILE` with results from `leyline mutants
+quick-<slug>` to attach kill-rate checks (opt-in gating via `[mutants]` in `openspec/leyline.toml`).
 
 When the change has grown past quick (more than three functions edited, a channel crossed, or a caller that must
 change left as it was), the page says so and gives the way into a spec: write `openspec/changes/<id>/`, run
@@ -252,8 +260,9 @@ change left as it was), the page says so and gives the way into a spec: write `o
 <id>` and `leyline check <id>`.
 
 The change is stored as `quick-<slug>`, and the review steps take it as they take `pr-<id>`: `leyline spec facts
-quick-<slug> --reviewer logic`, `leyline spec finding`, `leyline spec findings`, `leyline affected-tests` and
-`leyline spec forget quick-<slug>` (which deletes its baseline). The MCP tool is `quick`.
+quick-<slug> --reviewer logic`, `leyline spec finding`, `leyline spec findings`, `leyline affected-tests`,
+`leyline mutants quick-<slug>`, `leyline audit quick-<slug>` and `leyline spec forget quick-<slug>` (which deletes
+its baseline). The MCP tool is `quick`.
 
 Run it again after new commits and the page opens with **Since the last review (`<sha>`, `<when>`)**: the functions
 edited, added and removed between the two heads (not since the base), the facts that are new (a caller newly broken)
